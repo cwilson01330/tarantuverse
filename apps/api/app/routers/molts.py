@@ -2,7 +2,7 @@
 Molt log routes
 """
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 import uuid
 
@@ -29,6 +29,7 @@ from app.utils.legacy_logs import tarantula_logs
 from app.utils.instar import adjust_instar_for_molt
 from app.utils.feeding_pause import end_premolt_pause_for_molt
 from app.utils.closed_animals import refuse_if_closed_invert, refuse_if_closed_legacy
+from app.utils import client_ids as cid_util
 
 router = APIRouter()
 
@@ -62,6 +63,7 @@ async def get_molt_logs(
 async def create_molt_log(
     tarantula_id: uuid.UUID,
     molt_data: MoltLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -74,16 +76,30 @@ async def create_molt_log(
 
     if not tarantula:
         raise HTTPException(status_code=404, detail="Tarantula not found")
+    replay = cid_util.early_replay(
+        db, MoltLog, molt_data.client_id, parent_attr="tarantula_id", parent_id=tarantula_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_legacy(db, tarantula)  # no new logs on a died / transferred animal
 
-    new_molt = MoltLog(
-        tarantula_id=tarantula_id,
-        invert_id=invert_id_if_exists(db, tarantula_id),  # ADR-005 A2
-        **molt_data.model_dump()
-    )
+    def _insert():
+        molt = MoltLog(
+            tarantula_id=tarantula_id,
+            invert_id=invert_id_if_exists(db, tarantula_id),  # ADR-005 A2
+            **molt_data.model_dump()
+        )
+        db.add(molt)
+        db.flush()
+        return molt
 
-    db.add(new_molt)
-    db.flush()
+    new_molt, created = cid_util.insert_once(
+        db, MoltLog, molt_data.client_id,
+        parent_attr="tarantula_id", parent_id=tarantula_id, prechecked=True, insert=_insert,
+    )
+    if not created:  # a retry: the instar count, pause and activity already ran
+        cid_util.mark_replay(response)
+        return new_molt
     adjust_instar_for_molt(db, new_molt, +1)
     end_premolt_pause_for_molt(db, new_molt)  # a molt ends premolt
     db.commit()
@@ -146,6 +162,7 @@ async def get_scorpion_molt_logs(
 async def create_scorpion_molt_log(
     scorpion_id: uuid.UUID,
     molt_data: MoltLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -156,15 +173,30 @@ async def create_scorpion_molt_log(
     ).first()
     if not scorpion:
         raise HTTPException(status_code=404, detail="Scorpion not found")
+    replay = cid_util.early_replay(
+        db, MoltLog, molt_data.client_id, parent_attr="scorpion_id", parent_id=scorpion_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_legacy(db, scorpion)
 
-    new_molt = MoltLog(
-        scorpion_id=scorpion_id,
-        invert_id=invert_id_if_exists(db, scorpion_id),  # ADR-005 A2
-        **molt_data.model_dump(),
+    def _insert():
+        molt = MoltLog(
+            scorpion_id=scorpion_id,
+            invert_id=invert_id_if_exists(db, scorpion_id),  # ADR-005 A2
+            **molt_data.model_dump(),
+        )
+        db.add(molt)
+        db.flush()
+        return molt
+
+    new_molt, created = cid_util.insert_once(
+        db, MoltLog, molt_data.client_id,
+        parent_attr="scorpion_id", parent_id=scorpion_id, prechecked=True, insert=_insert,
     )
-    db.add(new_molt)
-    db.flush()
+    if not created:
+        cid_util.mark_replay(response)
+        return new_molt
     adjust_instar_for_molt(db, new_molt, +1)
     end_premolt_pause_for_molt(db, new_molt)  # a molt ends premolt
     db.commit()
@@ -212,6 +244,7 @@ async def get_centipede_molt_logs(
 async def create_centipede_molt_log(
     centipede_id: uuid.UUID,
     molt_data: MoltLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -223,14 +256,29 @@ async def create_centipede_molt_log(
     ).first()
     if not centipede:
         raise HTTPException(status_code=404, detail="Centipede not found")
+    replay = cid_util.early_replay(
+        db, MoltLog, molt_data.client_id, parent_attr="invert_id", parent_id=centipede_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_invert(centipede)
 
-    new_molt = MoltLog(
-        invert_id=centipede_id,
-        **molt_data.model_dump(),
+    def _insert():
+        molt = MoltLog(
+            invert_id=centipede_id,
+            **molt_data.model_dump(),
+        )
+        db.add(molt)
+        db.flush()
+        return molt
+
+    new_molt, created = cid_util.insert_once(
+        db, MoltLog, molt_data.client_id,
+        parent_attr="invert_id", parent_id=centipede_id, prechecked=True, insert=_insert,
     )
-    db.add(new_molt)
-    db.flush()
+    if not created:
+        cid_util.mark_replay(response)
+        return new_molt
     adjust_instar_for_molt(db, new_molt, +1)
     end_premolt_pause_for_molt(db, new_molt)  # a molt ends premolt
     db.commit()
@@ -273,6 +321,7 @@ async def get_whip_spider_molt_logs(
 async def create_whip_spider_molt_log(
     whip_spider_id: uuid.UUID,
     molt_data: MoltLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -284,14 +333,29 @@ async def create_whip_spider_molt_log(
     ).first()
     if not whip_spider:
         raise HTTPException(status_code=404, detail="Whip spider not found")
+    replay = cid_util.early_replay(
+        db, MoltLog, molt_data.client_id, parent_attr="invert_id", parent_id=whip_spider_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_invert(whip_spider)
 
-    new_molt = MoltLog(
-        invert_id=whip_spider_id,
-        **molt_data.model_dump(),
+    def _insert():
+        molt = MoltLog(
+            invert_id=whip_spider_id,
+            **molt_data.model_dump(),
+        )
+        db.add(molt)
+        db.flush()
+        return molt
+
+    new_molt, created = cid_util.insert_once(
+        db, MoltLog, molt_data.client_id,
+        parent_attr="invert_id", parent_id=whip_spider_id, prechecked=True, insert=_insert,
     )
-    db.add(new_molt)
-    db.flush()
+    if not created:
+        cid_util.mark_replay(response)
+        return new_molt
     adjust_instar_for_molt(db, new_molt, +1)
     end_premolt_pause_for_molt(db, new_molt)  # a molt ends premolt
     db.commit()
@@ -329,15 +393,31 @@ async def get_invert_molt_logs(
 async def create_invert_molt_log(
     invert_id: uuid.UUID,
     molt_data: MoltLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Log a molt for any invert the caller owns. Sets only invert_id."""
     invert, access = load_invert(db, current_user, invert_id, "logger", not_found="Animal not found")
+    replay = cid_util.early_replay(
+        db, MoltLog, molt_data.client_id, parent_attr="invert_id", parent_id=invert_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_invert(invert)  # no new logs on a died / transferred animal
-    new_molt = MoltLog(**invert_log_fields(db, invert), logged_by_user_id=access.logged_by_user_id, **molt_data.model_dump())
-    db.add(new_molt)
-    db.flush()
+    def _insert():
+        molt = MoltLog(**invert_log_fields(db, invert), logged_by_user_id=access.logged_by_user_id, **molt_data.model_dump())
+        db.add(molt)
+        db.flush()
+        return molt
+
+    new_molt, created = cid_util.insert_once(
+        db, MoltLog, molt_data.client_id,
+        parent_attr="invert_id", parent_id=invert_id, prechecked=True, insert=_insert,
+    )
+    if not created:
+        cid_util.mark_replay(response)
+        return new_molt
     adjust_instar_for_molt(db, new_molt, +1)
     end_premolt_pause_for_molt(db, new_molt)  # a molt ends premolt
     db.commit()
@@ -452,7 +532,7 @@ async def create_colony_molt_log(
     """
     colony, access = load_colony(db, current_user, colony_id, "logger", not_found="Colony not found")
 
-    payload = molt_data.model_dump()
+    payload = molt_data.model_dump(exclude={"client_id"})  # colonies don't take offline retries
     payload["is_unidentified"] = True
     new_molt = MoltLog(colony_id=colony_id, logged_by_user_id=access.logged_by_user_id, **payload)
     db.add(new_molt)

@@ -2,7 +2,7 @@
 Feeding log schemas
 """
 from pydantic import BaseModel, Field
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 from datetime import date, datetime
 from decimal import Decimal
 import uuid
@@ -32,7 +32,9 @@ class FeedingLogBase(BaseModel):
 
 class FeedingLogCreate(FeedingLogBase):
     """Schema for creating a new feeding log"""
-    pass
+    # Phone-made id (offline mode): a retry with the same id returns the first
+    # row instead of writing a second. See utils/client_ids.py.
+    client_id: Optional[uuid.UUID] = None
 
 
 class FeedingLogUpdate(BaseModel):
@@ -60,6 +62,9 @@ class BulkFeedingRequest(BaseModel):
     food_size: Optional[str] = None
     quantity: int = 1
     notes: Optional[str] = None
+    # Phone-made ids, one per animal (target id -> client_id), so a retried
+    # batch skips animals it already saved. See utils/client_ids.py.
+    client_ids: Optional[Dict[uuid.UUID, uuid.UUID]] = None
 
 
 class BulkFeedingSkip(BaseModel):
@@ -111,6 +116,15 @@ class AnimalBulkFeedingRequest(BaseModel):
     food_size: Optional[str] = None
     quantity: int = 1
     notes: Optional[str] = None
+    # Phone-made ids, one per animal (animal id -> client_id), so a retried
+    # batch skips animals it already saved. See utils/client_ids.py.
+    client_ids: Optional[Dict[uuid.UUID, uuid.UUID]] = None
+
+
+class QuickFeedRequest(BaseModel):
+    """Optional body of POST /animals/{id}/quick-feed. Old app builds send no
+    body at all; `{}` means the same."""
+    client_id: Optional[uuid.UUID] = None
 
 
 class AnimalBulkFeedingSkip(BaseModel):

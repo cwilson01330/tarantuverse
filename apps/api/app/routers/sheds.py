@@ -20,7 +20,7 @@ shed date so dashboards don't scan the full shed history for the
 from typing import List
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -31,6 +31,7 @@ from app.schemas.shed_log import ShedLogCreate, ShedLogUpdate, ShedLogResponse
 from app.utils.dependencies import get_current_user
 from app.utils.access import access_helper, load_animal, load_log_parent, policy, require_can_change
 from app.routers.animals import refuse_if_closed
+from app.utils import client_ids as cid_util
 
 router = APIRouter()
 
@@ -76,25 +77,42 @@ async def list_sheds(
 async def create_shed(
     animal_id: uuid.UUID,
     shed_data: ShedLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Log a shed. Denormalizes `animals.last_shed_at` so the dashboard
     "X days since shed" badge doesn't re-scan the shed history."""
     animal, access = load_animal(db, current_user, animal_id, "logger")
+    replay = cid_util.early_replay(
+        db, ShedLog, shed_data.client_id, parent_attr="animal_id", parent_id=animal_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed
+        return replay
     refuse_if_closed(animal)  # no new logs on a died / transferred animal
 
-    new_shed = ShedLog(animal_id=animal_id, logged_by_user_id=access.logged_by_user_id, **shed_data.model_dump())
-    db.add(new_shed)
+    def _insert():
+        new_shed = ShedLog(animal_id=animal_id, logged_by_user_id=access.logged_by_user_id, **shed_data.model_dump())
+        db.add(new_shed)
 
-    # Denormalize last_shed_at — only move it forward, never backward
-    # (so backfilling an old shed doesn't regress the dashboard badge).
-    shed_date = new_shed.shed_at.date() if new_shed.shed_at else None
-    if shed_date and (
-        animal.last_shed_at is None or shed_date > animal.last_shed_at
-    ):
-        animal.last_shed_at = shed_date
+        # Denormalize last_shed_at — only move it forward, never backward
+        # (so backfilling an old shed doesn't regress the dashboard badge).
+        shed_date = new_shed.shed_at.date() if new_shed.shed_at else None
+        if shed_date and (
+            animal.last_shed_at is None or shed_date > animal.last_shed_at
+        ):
+            animal.last_shed_at = shed_date
+        if shed_data.client_id is not None:
+            db.flush()  # the unique client_id index decides here, inside the savepoint
+        return new_shed
 
+    new_shed, created = cid_util.insert_once(
+        db, ShedLog, shed_data.client_id,
+        parent_attr="animal_id", parent_id=animal_id, prechecked=True, insert=_insert,
+    )
+    if not created:
+        cid_util.mark_replay(response)
+        return new_shed
     db.commit()
     db.refresh(new_shed)
     return new_shed

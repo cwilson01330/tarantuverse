@@ -32,7 +32,8 @@ class ShedLogBase(BaseModel):
 class ShedLogCreate(ShedLogBase):
     """Schema for creating a shed log. `animal_id` is taken from the
     route, not the payload."""
-    pass
+    # Phone-made id (offline mode): a retry returns the first row.
+    client_id: Optional[uuid.UUID] = None
 
 
 class ShedLogUpdate(BaseModel):

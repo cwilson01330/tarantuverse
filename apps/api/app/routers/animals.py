@@ -19,7 +19,7 @@ from datetime import date, datetime, timezone
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, selectinload
 
@@ -31,6 +31,7 @@ from app.models.shed_log import ShedLog
 from app.models.weight_log import WeightLog
 from app.models.animal_genotype import AnimalGenotype
 from app.models.feeding_log import FeedingLog
+from app.utils import client_ids as cid_util
 from app.models.photo import Photo
 from app.models.tarantula import Sex, Source  # shared DB enums
 from app.models.clutch import Clutch
@@ -540,6 +541,7 @@ async def list_feeding_status(
 @policy("logger")
 async def bulk_create_animal_feedings(
     payload: AnimalBulkFeedingRequest,
+    response: Response = None,
     collection: Optional[UUID] = Query(None, description="Owner's user id for a collection shared with you."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -566,10 +568,28 @@ async def bulk_create_animal_feedings(
     skipped = []
     resumed_ids = []
     closed_count = 0
+    new_ids = []  # animals that got a NEW row now (a replayed animal is already done)
+    replayed = 0
+    client_ids = payload.client_ids or {}
     for aid in requested:
         if aid not in owned_ids:
             skipped.append(AnimalBulkFeedingSkip(animal_id=aid, reason="Not found or not yours"))
             continue
+        cid = client_ids.get(aid)
+        # A retry of an entry saved before the animal closed counts as done,
+        # as it did the first time (checked before the closed skip).
+        if cid is not None:
+            try:
+                saved = cid_util.early_replay(
+                    db, FeedingLog, cid, parent_attr="animal_id", parent_id=aid, response=None,
+                )
+            except cid_util.ClientIdConflict:
+                skipped.append(AnimalBulkFeedingSkip(animal_id=aid, reason=cid_util.CONFLICT_DETAIL))
+                continue
+            if saved is not None:
+                created_ids.append(aid)
+                replayed += 1
+                continue
         # Died / transferred records are history — never log a feeding on
         # one. Skipped and reported like any other miss, so one stale id in a
         # Feeding Day selection doesn't sink the rest of the batch.
@@ -581,8 +601,11 @@ async def bulk_create_animal_feedings(
                 reason="Marked as died" if reason == "died" else "Transferred to another keeper",
             ))
             continue
-        db.add(
-            FeedingLog(
+        resumed = False
+
+        def _insert(aid=aid, cid=cid):
+            nonlocal resumed
+            row = FeedingLog(
                 animal_id=aid,
                 logged_by_user_id=access.logged_by_user_id,
                 fed_at=fed_at,
@@ -591,12 +614,30 @@ async def bulk_create_animal_feedings(
                 quantity=payload.quantity,
                 accepted=payload.accepted,
                 notes=payload.notes,
+                client_id=cid,
             )
-        )
+            db.add(row)
+            # Taking food ends a pause; refusing confirms it. See utils/feeding_pause.
+            resumed = bool(resume_if_accepted(owned_by_id[aid], payload.accepted))
+            if cid is not None:
+                db.flush()  # the unique client_id index decides, inside the savepoint
+            return row
+
+        try:
+            _row, created = cid_util.insert_once(
+                db, FeedingLog, cid, parent_attr="animal_id", parent_id=aid,
+                prechecked=True, insert=_insert,
+            )
+        except cid_util.ClientIdConflict:
+            skipped.append(AnimalBulkFeedingSkip(animal_id=aid, reason=cid_util.CONFLICT_DETAIL))
+            continue
         created_ids.append(aid)
-        # Taking food ends a pause; refusing confirms it. See utils/feeding_pause.
-        if resume_if_accepted(owned_by_id[aid], payload.accepted):
-            resumed_ids.append(aid)
+        if created:
+            new_ids.append(aid)
+            if resumed:
+                resumed_ids.append(aid)
+        else:
+            replayed += 1  # lost a race to the first request
 
     # Nothing to log and at least one of the asks was a died/transferred
     # animal: say so plainly rather than answer 201 with zero rows.
@@ -610,11 +651,13 @@ async def bulk_create_animal_feedings(
             ),
         )
 
-    if payload.accepted and created_ids:
-        db.query(Animal).filter(Animal.id.in_(created_ids)).update(
+    if payload.accepted and new_ids:
+        db.query(Animal).filter(Animal.id.in_(new_ids)).update(
             {Animal.last_fed_at: fed_at}, synchronize_session=False
         )
 
+    if replayed and replayed == len(created_ids):
+        cid_util.mark_replay(response)  # nothing new was written: a pure retry
     db.commit()
     return AnimalBulkFeedingResult(
         created_count=len(created_ids),

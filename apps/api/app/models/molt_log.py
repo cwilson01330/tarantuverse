@@ -1,7 +1,7 @@
 """
 Molt log model
 """
-from sqlalchemy import Column, Integer, Numeric, Boolean, DateTime, ForeignKey, Text, String, CheckConstraint
+from sqlalchemy import Column, Integer, Numeric, Boolean, DateTime, ForeignKey, Text, String, CheckConstraint, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, backref
 from sqlalchemy.sql import func
@@ -27,6 +27,11 @@ class MoltLog(Base):
         CheckConstraint(
             'feeding_pause_days IS NULL OR (feeding_pause_days >= 0 AND feeding_pause_days <= 60)',
             name='ck_molt_logs_feeding_pause_days',
+        ),
+        # cid_20261201_client_ids (see utils/client_ids.py).
+        Index(
+            "uq_molt_logs_client_id", "client_id",
+            unique=True, postgresql_where=text("client_id IS NOT NULL"),
         ),
     )
 
@@ -78,6 +83,8 @@ class MoltLog(Base):
     # Keeper-set pause on feeding reminders after this molt (days; 0 = don't
     # pause, NULL = use the taxon default). CHECK 0-60 in eff_20261110.
     feeding_pause_days = Column(Integer, nullable=True)
+    # cid_20261201_client_ids: phone-made id so a retried create leaves one row.
+    client_id = Column(UUID(as_uuid=True), nullable=True)
     premolt_started_at = Column(DateTime(timezone=True))
     # "Found a molt but don't know who." Meaningful for an enclosure-level or
     # communal record; for a colony-parented row it's implied — a colony molt

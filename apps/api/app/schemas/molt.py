@@ -57,7 +57,9 @@ class MoltLogBase(BaseModel):
 
 class MoltLogCreate(MoltLogBase):
     """Schema for creating a molt log"""
-    pass
+    # Phone-made id (offline mode): a retry with the same id returns the first
+    # row instead of writing a second. See utils/client_ids.py.
+    client_id: Optional[uuid.UUID] = None
 
 
 class MoltLogUpdate(BaseModel):

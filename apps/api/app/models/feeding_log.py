@@ -38,6 +38,12 @@ class FeedingLog(Base):
             "uq_feeding_logs_reminder_animal", "animal_id", "reminder_date",
             unique=True, postgresql_where=text("reminder_date IS NOT NULL"),
         ),
+        # cid_20261201_client_ids: a retried create with the same phone-made
+        # client_id never writes a second row.
+        Index(
+            "uq_feeding_logs_client_id", "client_id",
+            unique=True, postgresql_where=text("client_id IS NOT NULL"),
+        ),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -81,6 +87,9 @@ class FeedingLog(Base):
     # and uq_feeding_logs_reminder_animal (animal_id, reminder_date) make a
     # double tap create one log.
     reminder_date = Column(Date, nullable=True)
+    # cid_20261201_client_ids: phone-made id so a retried create leaves one row
+    # (unique partial index uq_feeding_logs_client_id, see utils/client_ids.py).
+    client_id = Column(UUID(as_uuid=True), nullable=True)
     food_type = Column(String(100))  # e.g., "cricket", "roach", "mealworm"
     food_size = Column(String(50))  # e.g., "small", "medium", "large"
     quantity = Column(Integer, default=1)  # For group feedings: "fed 8 roaches"

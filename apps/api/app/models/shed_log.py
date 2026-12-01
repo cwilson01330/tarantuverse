@@ -24,6 +24,8 @@ from sqlalchemy import (
     Text,
     String,
     CheckConstraint,
+    Index,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
@@ -37,6 +39,14 @@ class ShedLog(Base):
     # Polymorphic snake/lizard/frog FKs were collapsed into a single
     # animal_id in anm_20260514 (ADR-003). animal_id is NOT NULL, so
     # the old num_nonnulls CHECK is gone.
+    __table_args__ = (
+        # cid_20261201_client_ids: a retried create with the same phone-made
+        # client_id never writes a second row (see utils/client_ids.py).
+        Index(
+            "uq_shed_logs_client_id", "client_id",
+            unique=True, postgresql_where=text("client_id IS NOT NULL"),
+        ),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     # Who logged it when that wasn't the owner — a co-keeper (PRD-shared-
@@ -84,6 +94,9 @@ class ShedLog(Base):
     # Free-form + optional photo of the shed
     notes = Column(Text, nullable=True)
     image_url = Column(String(500), nullable=True)
+
+    # cid_20261201_client_ids: phone-made id so a retried create leaves one row.
+    client_id = Column(UUID(as_uuid=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

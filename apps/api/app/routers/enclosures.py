@@ -547,7 +547,7 @@ async def create_enclosure_feeding(
 
     new_feeding = FeedingLog(
         enclosure_id=enclosure_id,
-        **feeding_data.model_dump()
+        **feeding_data.model_dump(exclude={"client_id"})
     )
 
     db.add(new_feeding)
@@ -607,7 +607,7 @@ async def create_enclosure_molt(
 
     new_molt = MoltLog(
         enclosure_id=enclosure_id,
-        **molt_data.model_dump()
+        **molt_data.model_dump(exclude={"client_id"})
     )
 
     db.add(new_molt)

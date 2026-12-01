@@ -1,7 +1,7 @@
 """
 Feeding log routes
 """
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import List, Optional
@@ -24,6 +24,7 @@ from app.schemas.feeding import (
     BulkFeedingResult,
     BulkFeedingSkip,
     ReminderActionRequest,
+    QuickFeedRequest,
     ReminderActionResponse,
 )
 from app.schemas.feeding_reminder import FeedingReminderSummary
@@ -40,6 +41,7 @@ from app.utils.access import (
     scope_collection,
 )
 from app.utils.feeding_pause import resume_if_accepted, today_for_offset
+from app.utils import client_ids as cid_util
 from app.utils.rate_limit import limiter, user_or_ip
 from app.models.notification_preferences import NotificationPreferences
 from app.services.reminder_pushes import animal_title
@@ -88,6 +90,7 @@ async def get_feeding_logs(
 async def create_feeding_log(
     tarantula_id: uuid.UUID,
     feeding_data: FeedingLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -100,24 +103,41 @@ async def create_feeding_log(
 
     if not tarantula:
         raise HTTPException(status_code=404, detail="Tarantula not found")
+    replay = cid_util.early_replay(
+        db, FeedingLog, feeding_data.client_id, parent_attr="tarantula_id", parent_id=tarantula_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_legacy(db, tarantula)  # no new logs on a died / transferred animal
 
     # Create feeding log. invert_id is set if the corresponding Invert
     # row exists (which it does for any tarantula created post-A2 or
     # once backfill in Phase B runs); kept NULL otherwise so the FK
     # constraint doesn't fail on pre-A2 parents.
-    new_feeding = FeedingLog(
-        tarantula_id=tarantula_id,
-        invert_id=invert_id_if_exists(db, tarantula_id),
-        **feeding_data.model_dump()
+    def _insert():
+        new_feeding = FeedingLog(
+            tarantula_id=tarantula_id,
+            invert_id=invert_id_if_exists(db, tarantula_id),
+            **feeding_data.model_dump()
+        )
+
+        # Taking food ends a pause; a refusal confirms it. Applied on the single-
+        # feeding path too, not just Feeding Day — otherwise which screen you
+        # happened to use would decide whether the pause survived.
+        resume_if_accepted(tarantula, feeding_data.accepted, db)
+
+        db.add(new_feeding)
+        if feeding_data.client_id is not None:
+            db.flush()  # the unique client_id index decides here, inside the savepoint
+        return new_feeding
+
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="tarantula_id", parent_id=tarantula_id, prechecked=True, insert=_insert,
     )
-
-    # Taking food ends a pause; a refusal confirms it. Applied on the single-
-    # feeding path too, not just Feeding Day — otherwise which screen you
-    # happened to use would decide whether the pause survived.
-    resume_if_accepted(tarantula, feeding_data.accepted, db)
-
-    db.add(new_feeding)
+    if not created:  # a retry: the first request already did everything else
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     
@@ -172,6 +192,7 @@ async def get_animal_feeding_logs(
 async def create_animal_feeding_log(
     animal_id: uuid.UUID,
     feeding_data: FeedingLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -190,10 +211,25 @@ async def create_animal_feeding_log(
     herp icons — tarantula feedings still emit via create_activity.
     """
     animal, access = load_animal(db, current_user, animal_id, "logger")
+    # A retry of an entry saved before the animal closed answers 200 with that
+    # row (checked after access, before the closed refusal).
+    replay = cid_util.early_replay(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="animal_id", parent_id=animal_id, response=response,
+    )
+    if replay is not None:
+        return replay
     # A died or transferred animal's record is history: no new logs. Editing
     # or deleting an existing entry stays open (TV parity, tests/test_hv_closed_logs.py).
     refuse_if_closed(animal)
-    new_feeding = _create_animal_feeding(db, animal, feeding_data, access)
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="animal_id", parent_id=animal_id, prechecked=True,
+        insert=lambda: _create_animal_feeding(db, animal, feeding_data, access),
+    )
+    if not created:  # lost a race to the first request, which did everything
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     return new_feeding
@@ -242,6 +278,8 @@ def _create_animal_feeding(
 @policy("logger")
 async def quick_feed_animal(
     animal_id: uuid.UUID,
+    payload: Optional[QuickFeedRequest] = None,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -251,6 +289,12 @@ async def quick_feed_animal(
     daily); precise details can still be edited on the log afterward.
     """
     animal, access = load_animal(db, current_user, animal_id, "logger")
+    client_id = payload.client_id if payload else None
+    replay = cid_util.early_replay(
+        db, FeedingLog, client_id, parent_attr="animal_id", parent_id=animal_id, response=response,
+    )
+    if replay is not None:
+        return replay
     refuse_if_closed(animal)  # no new logs on a died / transferred animal
 
     # Remember the last meal (most recent feeding of any outcome).
@@ -262,26 +306,39 @@ async def quick_feed_animal(
     )
 
     now = datetime.utcnow()
-    new_feeding = FeedingLog(
-        animal_id=animal_id,
-        fed_at=now,
-        accepted=True,
-        food_type=last.food_type if last else None,
-        food_size=last.food_size if last else None,
-        logged_by_user_id=access.logged_by_user_id,
+
+    def _insert():
+        new_feeding = FeedingLog(
+            animal_id=animal_id,
+            fed_at=now,
+            accepted=True,
+            food_type=last.food_type if last else None,
+            food_size=last.food_size if last else None,
+            logged_by_user_id=access.logged_by_user_id,
+            client_id=client_id,
+        )
+        # Quick-feed is accepted by definition, so it always ends a pause.
+        resume_if_accepted(animal, True)
+        db.add(new_feeding)
+
+        # last_fed_at may come back tz-aware from the DB while `now` is naive —
+        # normalize before comparing to avoid a naive/aware TypeError.
+        prev_fed = animal.last_fed_at
+        if prev_fed is not None and prev_fed.tzinfo is not None:
+            prev_fed = prev_fed.replace(tzinfo=None)
+        if prev_fed is None or now > prev_fed:
+            animal.last_fed_at = now
+        if client_id is not None:
+            db.flush()  # the unique client_id index decides here, inside the savepoint
+        return new_feeding
+
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, client_id,
+        parent_attr="animal_id", parent_id=animal_id, prechecked=True, insert=_insert,
     )
-    # Quick-feed is accepted by definition, so it always ends a pause.
-    resume_if_accepted(animal, True)
-    db.add(new_feeding)
-
-    # last_fed_at may come back tz-aware from the DB while `now` is naive —
-    # normalize before comparing to avoid a naive/aware TypeError.
-    prev_fed = animal.last_fed_at
-    if prev_fed is not None and prev_fed.tzinfo is not None:
-        prev_fed = prev_fed.replace(tzinfo=None)
-    if prev_fed is None or now > prev_fed:
-        animal.last_fed_at = now
-
+    if not created:
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     return new_feeding
@@ -320,6 +377,7 @@ async def get_scorpion_feeding_logs(
 async def create_scorpion_feeding_log(
     scorpion_id: uuid.UUID,
     feeding_data: FeedingLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -337,21 +395,38 @@ async def create_scorpion_feeding_log(
 
     if not scorpion:
         raise HTTPException(status_code=404, detail="Scorpion not found")
+    replay = cid_util.early_replay(
+        db, FeedingLog, feeding_data.client_id, parent_attr="scorpion_id", parent_id=scorpion_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_legacy(db, scorpion)
 
-    # ADR-005 A2 — also set invert_id when the corresponding row exists.
-    new_feeding = FeedingLog(
-        scorpion_id=scorpion_id,
-        invert_id=invert_id_if_exists(db, scorpion_id),
-        **feeding_data.model_dump(),
-    )
-    # Taking food ends a pause; a refusal confirms it. This path was the only
-    # feeding route that never cleared one, so a paused scorpion stayed paused
-    # after eating — and stayed exempt from overdue detection, which is the
-    # blind spot utils/feeding_pause exists to close.
-    resume_if_accepted(scorpion, feeding_data.accepted, db)
+    def _insert():
+        # ADR-005 A2 — also set invert_id when the corresponding row exists.
+        new_feeding = FeedingLog(
+            scorpion_id=scorpion_id,
+            invert_id=invert_id_if_exists(db, scorpion_id),
+            **feeding_data.model_dump(),
+        )
+        # Taking food ends a pause; a refusal confirms it. This path was the only
+        # feeding route that never cleared one, so a paused scorpion stayed paused
+        # after eating — and stayed exempt from overdue detection, which is the
+        # blind spot utils/feeding_pause exists to close.
+        resume_if_accepted(scorpion, feeding_data.accepted, db)
 
-    db.add(new_feeding)
+        db.add(new_feeding)
+        if feeding_data.client_id is not None:
+            db.flush()
+        return new_feeding
+
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="scorpion_id", parent_id=scorpion_id, prechecked=True, insert=_insert,
+    )
+    if not created:
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     return new_feeding
@@ -395,6 +470,7 @@ async def get_centipede_feeding_logs(
 async def create_centipede_feeding_log(
     centipede_id: uuid.UUID,
     feeding_data: FeedingLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -412,13 +488,30 @@ async def create_centipede_feeding_log(
     ).first()
     if not centipede:
         raise HTTPException(status_code=404, detail="Centipede not found")
+    replay = cid_util.early_replay(
+        db, FeedingLog, feeding_data.client_id, parent_attr="invert_id", parent_id=centipede_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_invert(centipede)
 
-    new_feeding = FeedingLog(
-        invert_id=centipede_id,
-        **feeding_data.model_dump(),
+    def _insert():
+        new_feeding = FeedingLog(
+            invert_id=centipede_id,
+            **feeding_data.model_dump(),
+        )
+        db.add(new_feeding)
+        if feeding_data.client_id is not None:
+            db.flush()
+        return new_feeding
+
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="invert_id", parent_id=centipede_id, prechecked=True, insert=_insert,
     )
-    db.add(new_feeding)
+    if not created:
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     return new_feeding
@@ -461,6 +554,7 @@ async def get_whip_spider_feeding_logs(
 async def create_whip_spider_feeding_log(
     whip_spider_id: uuid.UUID,
     feeding_data: FeedingLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -472,13 +566,30 @@ async def create_whip_spider_feeding_log(
     ).first()
     if not whip_spider:
         raise HTTPException(status_code=404, detail="Whip spider not found")
+    replay = cid_util.early_replay(
+        db, FeedingLog, feeding_data.client_id, parent_attr="invert_id", parent_id=whip_spider_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_invert(whip_spider)
 
-    new_feeding = FeedingLog(
-        invert_id=whip_spider_id,
-        **feeding_data.model_dump(),
+    def _insert():
+        new_feeding = FeedingLog(
+            invert_id=whip_spider_id,
+            **feeding_data.model_dump(),
+        )
+        db.add(new_feeding)
+        if feeding_data.client_id is not None:
+            db.flush()
+        return new_feeding
+
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="invert_id", parent_id=whip_spider_id, prechecked=True, insert=_insert,
     )
-    db.add(new_feeding)
+    if not created:
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     return new_feeding
@@ -516,6 +627,7 @@ async def get_invert_feeding_logs(
 async def create_invert_feeding_log(
     invert_id: uuid.UUID,
     feeding_data: FeedingLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -525,8 +637,20 @@ async def create_invert_feeding_log(
     the legacy tarantula screens (utils/access.invert_log_fields).
     """
     invert, access = load_invert(db, current_user, invert_id, "logger")
+    replay = cid_util.early_replay(
+        db, FeedingLog, feeding_data.client_id, parent_attr="invert_id", parent_id=invert_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed still answers 200
+        return replay
     refuse_if_closed_invert(invert)  # no new logs on a died / transferred animal
-    new_feeding = _create_invert_feeding(db, invert, feeding_data, access)
+    new_feeding, created = cid_util.insert_once(
+        db, FeedingLog, feeding_data.client_id,
+        parent_attr="invert_id", parent_id=invert_id, prechecked=True,
+        insert=lambda: _create_invert_feeding(db, invert, feeding_data, access),
+    )
+    if not created:
+        cid_util.mark_replay(response)
+        return new_feeding
     db.commit()
     db.refresh(new_feeding)
     return new_feeding
@@ -813,7 +937,7 @@ async def create_colony_feeding_log(
     new_feeding = FeedingLog(
         colony_id=colony_id,
         logged_by_user_id=access.logged_by_user_id,
-        **feeding_data.model_dump(),
+        **feeding_data.model_dump(exclude={"client_id"}),  # colonies don't take offline retries
     )
     db.add(new_feeding)
     db.commit()
@@ -829,6 +953,7 @@ async def create_colony_feeding_log(
 @policy("logger")
 async def bulk_create_invert_feedings(
     payload: BulkFeedingRequest,
+    response: Response = None,
     collection: Optional[uuid.UUID] = Query(None, description="Owner's user id when logging in a shared collection"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -862,18 +987,38 @@ async def bulk_create_invert_feedings(
     created_ids = []
     skipped = []
     resumed_ids = []
+    replayed = 0  # animals whose client_id had already saved a row
+    client_ids = payload.client_ids or {}
     for iid in requested:
         if iid not in owned_ids:
             skipped.append(BulkFeedingSkip(invert_id=iid, reason="Not found or not yours"))
             continue
+        cid = client_ids.get(iid)
+        # A retry of an entry saved before the animal closed counts as done,
+        # exactly as it did the first time (checked before the closed skip).
+        if cid is not None:
+            try:
+                saved = cid_util.early_replay(
+                    db, FeedingLog, cid, parent_attr="invert_id", parent_id=iid, response=None,
+                )
+            except cid_util.ClientIdConflict:
+                skipped.append(BulkFeedingSkip(invert_id=iid, reason=cid_util.CONFLICT_DETAIL))
+                continue
+            if saved is not None:
+                created_ids.append(iid)
+                replayed += 1
+                continue
         # A died / transferred animal takes no new logs — skipped and
         # reported, never fatal to the rest of the batch (stale tab).
         closed = skip_reason(owned_by_id[iid])
         if closed:
             skipped.append(BulkFeedingSkip(invert_id=iid, reason=closed))
             continue
-        db.add(
-            FeedingLog(
+        resumed = False
+
+        def _insert(iid=iid, cid=cid):
+            nonlocal resumed
+            row = FeedingLog(
                 **invert_log_fields(db, owned_by_id[iid]),
                 logged_by_user_id=access.logged_by_user_id,
                 fed_at=fed_at,
@@ -882,13 +1027,34 @@ async def bulk_create_invert_feedings(
                 quantity=payload.quantity,
                 accepted=payload.accepted,
                 notes=payload.notes,
+                client_id=cid,
             )
-        )
-        created_ids.append(iid)
-        # Taking food ends a pause. A refusal doesn't — see utils/feeding_pause.
-        if resume_if_accepted(owned_by_id[iid], payload.accepted, db):
-            resumed_ids.append(iid)
+            db.add(row)
+            # Taking food ends a pause. A refusal doesn't — see utils/feeding_pause.
+            resumed = bool(resume_if_accepted(owned_by_id[iid], payload.accepted, db))
+            if cid is not None:
+                db.flush()  # the unique client_id index decides, inside the savepoint
+            return row
 
+        try:
+            _row, created = cid_util.insert_once(
+                db, FeedingLog, cid, parent_attr="invert_id", parent_id=iid, insert=_insert,
+                prechecked=True,
+            )
+        except cid_util.ClientIdConflict:
+            # The client_id already belongs to another animal: this animal is
+            # skipped, the rest of the batch still saves.
+            skipped.append(BulkFeedingSkip(invert_id=iid, reason=cid_util.CONFLICT_DETAIL))
+            continue
+        created_ids.append(iid)  # a replayed animal counts as done, as it did the first time
+        if created:
+            if resumed:
+                resumed_ids.append(iid)
+        else:
+            replayed += 1
+
+    if replayed and replayed == len(created_ids):
+        cid_util.mark_replay(response)  # nothing new was written: a pure retry
     db.commit()
     return BulkFeedingResult(
         created_count=len(created_ids),

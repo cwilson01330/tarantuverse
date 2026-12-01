@@ -27,7 +27,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -40,6 +40,7 @@ from app.models.reptile_species import ReptileSpecies
 from app.models.weight_log import WeightLog
 from app.services.feeding_reminder_service import parse_frequency_string
 from app.routers.animals import refuse_if_closed
+from app.utils import client_ids as cid_util
 from app.schemas.animal import AnimalFeedingStatusItem
 from app.services.animal_feeding_status import evaluate_animals
 from app.schemas.weight_log import (
@@ -268,6 +269,7 @@ async def weight_trend(
 async def create_weight_log(
     animal_id: uuid.UUID,
     payload: WeightLogCreate,
+    response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -275,23 +277,37 @@ async def create_weight_log(
     new entry is the most recent one — backfilling older weights leaves
     the current-weight hint untouched."""
     animal, access = load_animal(db, current_user, animal_id, "logger")
+    replay = cid_util.early_replay(
+        db, WeightLog, payload.client_id, parent_attr="animal_id", parent_id=animal_id, response=response,
+    )
+    if replay is not None:  # a retry of an entry saved before the animal closed
+        return replay
     refuse_if_closed(animal)  # no new logs on a died / transferred animal
 
-    new_log = WeightLog(animal_id=animal_id, logged_by_user_id=access.logged_by_user_id, **payload.model_dump())
-    db.add(new_log)
-    db.flush()  # so new_log.weighed_at is populated before comparison
+    def _insert():
+        new_log = WeightLog(animal_id=animal_id, logged_by_user_id=access.logged_by_user_id, **payload.model_dump())
+        db.add(new_log)
+        db.flush()  # so new_log.weighed_at is populated; the client_id index decides here
 
-    latest_existing = (
-        db.query(func.max(WeightLog.weighed_at))
-        .filter(
-            WeightLog.animal_id == animal_id,
-            WeightLog.id != new_log.id,
+        latest_existing = (
+            db.query(func.max(WeightLog.weighed_at))
+            .filter(
+                WeightLog.animal_id == animal_id,
+                WeightLog.id != new_log.id,
+            )
+            .scalar()
         )
-        .scalar()
-    )
-    if latest_existing is None or new_log.weighed_at >= latest_existing:
-        animal.current_weight_g = new_log.weight_g
+        if latest_existing is None or new_log.weighed_at >= latest_existing:
+            animal.current_weight_g = new_log.weight_g
+        return new_log
 
+    new_log, created = cid_util.insert_once(
+        db, WeightLog, payload.client_id,
+        parent_attr="animal_id", parent_id=animal_id, prechecked=True, insert=_insert,
+    )
+    if not created:
+        cid_util.mark_replay(response)
+        return new_log
     db.commit()
     db.refresh(new_log)
     return new_log
