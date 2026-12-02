@@ -15,7 +15,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { apiClient } from '../../src/services/api';
+import { apiClient, isSimulatingOffline, setSimulateOffline } from '../../src/services/api';
+import { isOfflineError } from '../../src/lib/offline/detect';
 import { useAuth } from '../../src/contexts/AuthContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
 
@@ -48,6 +49,13 @@ export default function AdminSettingsScreen() {
   const [loading, setLoading] = useState(true);
   const [pendingChanges, setPendingChanges] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  // Offline-mode testing aid (admins only; this screen sends anyone else back).
+  // Stored on this phone as offline_simulate_v1; sign-out turns it off.
+  const [simulateOffline, setSimulateOfflineState] = useState(isSimulatingOffline());
+  const toggleSimulateOffline = async (on: boolean) => {
+    setSimulateOfflineState(on);
+    await setSimulateOffline(on);
+  };
 
   useEffect(() => {
     // Wait for auth to finish loading before checking permissions
@@ -65,7 +73,8 @@ export default function AdminSettingsScreen() {
       const res = await apiClient.get('/admin/settings');
       setSettings(res.data);
     } catch (error) {
-      Alert.alert('Error', 'Failed to load system settings');
+      // Offline (or simulating it): the testing switch below still works.
+      if (!isOfflineError(error)) Alert.alert('Error', 'Failed to load system settings');
     } finally {
       setLoading(false);
     }
@@ -158,6 +167,30 @@ export default function AdminSettingsScreen() {
             </View>
           </View>
         )}
+
+        {/* Testing aid: this phone only, never a server setting. */}
+        <View style={styles.section}>
+          <View style={[styles.sectionHeader, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
+            <MaterialCommunityIcons name="cloud-off-outline" size={20} color={colors.primary} />
+            <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>Testing (this phone)</Text>
+          </View>
+          <View style={[styles.settingRow, { backgroundColor: colors.surface }]}>
+            <View style={styles.settingInfo}>
+              <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>Simulate offline</Text>
+              <Text style={[styles.settingDesc, { color: colors.textSecondary }]}>
+                Every request fails as if this phone had no connection. Turned off when you sign out.
+              </Text>
+            </View>
+            <View style={styles.settingControl}>
+              <Switch
+                value={simulateOffline}
+                onValueChange={(on) => void toggleSimulateOffline(on)}
+                trackColor={{ false: colors.border, true: colors.primary }}
+                accessibilityLabel="Simulate offline"
+              />
+            </View>
+          </View>
+        </View>
 
         {/* Categories */}
         {CATEGORY_ORDER.map(cat => {

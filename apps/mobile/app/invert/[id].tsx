@@ -11,6 +11,10 @@ import {
   ActivityIndicator, Alert, FlatList, Image, Linking, ScrollView, Share, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -100,6 +104,11 @@ function InvertDetailScreen() {
   // Bumped when fetchAll finishes; the cost card refetches on it (not on focus).
   const [costKey, setCostKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  // Offline mode: bar while anything shown came from the phone's copy;
+  // `offlineMiss` = the animal itself failed offline and isn't on this phone.
+  const offline = useScreenOffline();
+  const [offlineMiss, setOfflineMiss] = useState(false);
+  const loadedOnce = useRef(false);
   /** Slices that failed to load on the last fetch (empty = all good). */
   const [partialFailure, setPartialFailure] = useState<string[]>([]);
   // Lets the hero's photo-count chip jump to the gallery section.
@@ -173,6 +182,7 @@ function InvertDetailScreen() {
     if (!id) return;
     setLoading(true);
     setError(null);
+    setOfflineMiss(false);
     try {
       const i = await getInvert(id);
       setInvert(i);
@@ -211,11 +221,14 @@ function InvertDetailScreen() {
           ? listInvertEggSacs(id).catch(() => null)
           : Promise.resolve(null),
       ]);
+      offline.reset();
+      loadedOnce.current = true;
+      markCached(offline, i, f, m, sub, p, g, pr, fs, ev, care, sacs);
       setEggSacs(sacs);
       // Optional hint only, so a failure here isn't reported as missing data.
       if (tracksInstars(i.taxon) && i.species_id) {
         getInvertSpecies(i.species_id)
-          .then((sp) => { setMoltsToAdult(sp.typical_instars_to_maturity ?? null); setSpeciesFamily(sp.family ?? null); })
+          .then((sp) => { markCached(offline, sp); setMoltsToAdult(sp.typical_instars_to_maturity ?? null); setSpeciesFamily(sp.family ?? null); })
           .catch(() => { setMoltsToAdult(null); setSpeciesFamily(null); });
       } else {
         setMoltsToAdult(null);
@@ -227,13 +240,19 @@ function InvertDetailScreen() {
       setCareLogs(care);
       setFeedingStats(fs);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't load this animal.");
+      // Offline and never opened on this phone: "Not available offline".
+      if (isOfflineError(err)) {
+        setOfflineMiss(true);
+        // This animal is already on screen from an earlier load: keep the bar, with its true age.
+        if (loadedOnce.current) offline.reset({ keptOld: true });
+      } else setError(err instanceof Error ? err.message : "Couldn't load this animal.");
     } finally {
       // Before setLoading(false): the cost card is unmounted while `loading`
       // is true, so it mounts once with the new key and fetches once per reload.
       setCostKey((k) => k + 1);
       setLoading(false);
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- offline's functions are stable
   }, [id]);
 
   useFocusEffect(useCallback(() => { fetchAll(); }, [fetchAll]));
@@ -251,16 +270,19 @@ function InvertDetailScreen() {
     const taxon = invert.taxon;
     const want = new Set(slices);
     const jobs: Promise<unknown>[] = [];
-    if (want.has('invert')) jobs.push(getInvert(id).then(setInvert));
-    if (want.has('feedings')) jobs.push(listInvertFeedings(taxon, id).then(setFeedings));
-    if (want.has('feedingStats') && taxonHasModule(taxon, 'feedingStats')) jobs.push(getInvertFeedingStats(id).then(setFeedingStats));
-    if (want.has('molts')) jobs.push(listInvertMolts(taxon, id).then(setMolts));
-    if (want.has('growth') && taxonHasModule(taxon, 'growth')) jobs.push(getInvertGrowth(id).then(setGrowth));
-    if (want.has('substrate')) jobs.push(listInvertSubstrateChanges(taxon, id).then(setSubstrate));
-    if (want.has('photos')) jobs.push(listInvertPhotos(taxon, id).then(setPhotos));
-    if (want.has('events')) jobs.push(listInvertEvents(id).then(setEvents));
-    if (want.has('care')) jobs.push(listInvertCareLogs(id).then(setCareLogs));
+    // Set the state and hand the value on, so the offline bar can see it.
+    const keep = <T,>(set: (v: T) => void) => (v: T) => { set(v); return v; };
+    if (want.has('invert')) jobs.push(getInvert(id).then(keep(setInvert)));
+    if (want.has('feedings')) jobs.push(listInvertFeedings(taxon, id).then(keep(setFeedings)));
+    if (want.has('feedingStats') && taxonHasModule(taxon, 'feedingStats')) jobs.push(getInvertFeedingStats(id).then(keep(setFeedingStats)));
+    if (want.has('molts')) jobs.push(listInvertMolts(taxon, id).then(keep(setMolts)));
+    if (want.has('growth') && taxonHasModule(taxon, 'growth')) jobs.push(getInvertGrowth(id).then(keep(setGrowth)));
+    if (want.has('substrate')) jobs.push(listInvertSubstrateChanges(taxon, id).then(keep(setSubstrate)));
+    if (want.has('photos')) jobs.push(listInvertPhotos(taxon, id).then(keep(setPhotos)));
+    if (want.has('events')) jobs.push(listInvertEvents(id).then(keep(setEvents)));
+    if (want.has('care')) jobs.push(listInvertCareLogs(id).then(keep(setCareLogs)));
     const results = await Promise.allSettled(jobs);
+    markCached(offline, ...results.map((r) => (r.status === 'fulfilled' ? r.value : null)));
     if (results.some((r) => r.status === 'rejected')) { await fetchAll(); return; }
     if (want.has('feedings') || want.has('molts')) setPremoltKey((k) => k + 1);
   }, [id, invert, fetchAll]);
@@ -390,6 +412,13 @@ function InvertDetailScreen() {
 
   if (loading) {
     return <View style={[styles.flex, styles.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
+  }
+  if (!invert && offlineMiss) {
+    return (
+      <View style={[styles.flex, { paddingTop: insets.top }]}>
+        <NotAvailableOffline onRetry={fetchAll} onBack={router.canGoBack() ? () => router.back() : undefined} />
+      </View>
+    );
   }
   if (error || !invert) {
     return (
@@ -751,6 +780,9 @@ function InvertDetailScreen() {
 
   return (
     <View style={styles.flex}>
+      {/* Full-bleed screen with no header: the bar takes the status-bar inset
+          itself, and the hero's own buttons then skip theirs (below). */}
+      <OfflineBar since={offline.offlineSince} style={{ paddingTop: insets.top + SPACING.xs }} />
       <ScrollView ref={scrollRef} contentContainerStyle={styles.scroll}>
         {/* Status card — design handoff 1a frame 4.
             Sits ABOVE the hero because it changes what everything below means.
@@ -809,7 +841,7 @@ function InvertDetailScreen() {
             style={StyleSheet.absoluteFill as any}
           />
 
-          <View style={[styles.heroActions, { top: insets.top + 8 }]}>
+          <View style={[styles.heroActions, { top: (offline.offlineSince === null ? insets.top : 0) + 8 }]}>
             {heroButton('chevron-left', 'Back', () => router.back())}
             <View style={{ flex: 1 }} />
             {canKeep && heroButton('share-variant', 'Share', handleShare)}

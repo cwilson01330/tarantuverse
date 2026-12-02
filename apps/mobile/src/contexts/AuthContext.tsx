@@ -1,7 +1,14 @@
 import React, { createContext, useState, useContext, useEffect, useCallback, useRef, ReactNode } from 'react';
 import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { apiClient, authEvents, AUTH_EXPIRED_EVENT } from '../services/api';
+import {
+  apiClient,
+  authEvents,
+  AUTH_EXPIRED_EVENT,
+  clearOfflineCache,
+  offlineAccountId,
+  setSimulateOffline,
+} from '../services/api';
 import { signInWithGoogle, signInWithApple, signOutFromGoogle, isGoogleSignInAvailable, type OAuthLoginResult } from '../services/google-signin';
 import { registerPushToken } from '../services/notifications';
 import { getErrorMessage } from '../utils/errors';
@@ -377,6 +384,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const logout = async () => {
     sessionEpoch.bump();
     clearSharedCache();
+    // Whose read cache to clear below (read before the stored user goes).
+    const accountId = (await offlineAccountId()) ?? user?.id ?? null;
     // Sign out from Google if user was signed in with OAuth
     try {
       await signOutFromGoogle();
@@ -386,6 +395,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     await AsyncStorage.removeItem('auth_token');
     await AsyncStorage.removeItem('user');
+    // Offline mode: this account's read cache goes with the session (account
+    // deletion signs out through here too). Cleared AFTER the stored user is
+    // gone, so a response still in flight can't be written back afterwards.
+    // The admin "Simulate offline" switch is turned off so the next sign-in
+    // can reach the server. Neither call can throw.
+    if (accountId) await clearOfflineCache(accountId);
+    await setSimulateOffline(false);
     setToken(null);
     setUser(null);
   };

@@ -38,6 +38,10 @@ import {
   shareSpecies,
 } from '../../src/components/caresheet';
 import { useShortlistToggle } from '../../src/hooks/useShortlistToggle';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
 const VENOM_LABELS: Record<string, string> = { mild: 'Mild', moderate: 'Moderate', medically_significant: 'Medically significant' };
 // Care-level labels now come from careLevelMeta() in components/caresheet,
@@ -153,6 +157,10 @@ function InvertSpeciesCareSheetScreen() {
   const [species, setSpecies] = useState<InvertSpecies | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Offline mode: bar when the sheet came from the phone's copy; `offlineMiss`
+  // = it failed offline and was never viewed on this phone.
+  const offline = useScreenOffline();
+  const [offlineMiss, setOfflineMiss] = useState(false);
   // Enclosure open by default — the reason people open a care sheet. The
   // rest collapse, with a preview line so a closed sheet still says what's
   // inside.
@@ -162,10 +170,17 @@ function InvertSpeciesCareSheetScreen() {
 
   const fetch = useCallback(async () => {
     if (!id) return;
-    setLoading(true); setError(null);
-    try { setSpecies(await getInvertSpecies(id)); }
-    catch (err) { setError(err instanceof Error ? err.message : "Couldn't load this care sheet."); }
-    finally { setLoading(false); }
+    setLoading(true); setError(null); setOfflineMiss(false);
+    try {
+      const sp = await getInvertSpecies(id);
+      offline.reset();
+      markCached(offline, sp);
+      setSpecies(sp);
+    } catch (err) {
+      if (isOfflineError(err)) setOfflineMiss(true);
+      else setError(err instanceof Error ? err.message : "Couldn't load this care sheet.");
+    } finally { setLoading(false); }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- offline's functions are stable
   }, [id]);
   useEffect(() => { fetch(); }, [fetch]);
 
@@ -201,6 +216,13 @@ function InvertSpeciesCareSheetScreen() {
         <View style={{ paddingTop: 40, alignItems: 'center' }}>
           <ActivityIndicator color={colors.primary} size="large" />
         </View>
+      </View>
+    );
+  }
+  if (!species && offlineMiss) {
+    return (
+      <View style={[styles.flex, { paddingTop: insets.top }]}>
+        <NotAvailableOffline onRetry={fetch} onBack={router.canGoBack() ? () => router.back() : undefined} />
       </View>
     );
   }
@@ -255,6 +277,8 @@ function InvertSpeciesCareSheetScreen() {
           bookmarkBusy={bookmarkBusy}
           colors={colors}
         />
+
+        <OfflineBar since={offline.offlineSince} />
 
         <View style={styles.body}>
           <QuickStatsRow

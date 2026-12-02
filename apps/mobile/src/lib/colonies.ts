@@ -15,6 +15,7 @@
  * Collection endpoints use a trailing slash; by-id/action endpoints do not.
  */
 import { apiClient } from '../services/api';
+import { keepCacheTag } from './offline/state';
 import type { InvertTaxon, Source, Visibility } from './inverts';
 
 // ---------------------------------------------------------------------------
@@ -226,7 +227,8 @@ export async function listPastColonies(): Promise<ColonyListItem[]> {
   const { data } = await apiClient.get<ColonyListItem[]>('/colonies/', {
     params: { status: 'past', include_inactive: true },
   });
-  return data.filter((c) => c.is_active === false || !!c.ended_at);
+  // Keeps the offline-cache signal on the filtered copy (Collection's bar).
+  return keepCacheTag(data, data.filter((c) => c.is_active === false || !!c.ended_at));
 }
 
 export interface EndColonyPayload {

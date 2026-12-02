@@ -94,11 +94,16 @@ export function groupByLocation<T>(
 export function useLocations(collection?: string | null) {
   const [locations, setLocations] = useState<LocationItem[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const refresh = useCallback(async () => {
+  // Resolves to what it read (null on failure) so a screen can tell whether
+  // that copy came from the offline cache.
+  const refresh = useCallback(async (): Promise<LocationItem[] | null> => {
     try {
-      setLocations(await listLocations(collection));
+      const rows = await listLocations(collection);
+      setLocations(rows);
+      return rows;
     } catch {
       // Best effort — a failed fetch just means the picker starts empty.
+      return null;
     } finally {
       setLoaded(true);
     }

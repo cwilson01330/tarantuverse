@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   View,
@@ -31,6 +31,10 @@ import { bulkSetLocation, groupByLocation, listLocations, type LocationItem } fr
 import { maybeRequestReview } from '../../src/lib/reviewPrompt';
 import { feedingStatusText } from '../../src/lib/first-feeding';
 import { pauseLabel } from '../../src/lib/post-molt';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
 interface FeedingStatus {
   id: string;
@@ -86,6 +90,10 @@ export default function FeedingDayScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState('');
+  // Offline mode: bar while the list came from the phone's copy; `offlineMiss`
+  // = the list failed offline and this phone has no copy of it.
+  const offline = useScreenOffline();
+  const [offlineMiss, setOfflineMiss] = useState(false);
   const [filter, setFilter] = useState<FilterKey>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
@@ -118,6 +126,7 @@ export default function FeedingDayScreen() {
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const itemsLoaded = useRef(false);
   const fetchStatus = useCallback(async () => {
     try {
       const tz = new Date().getTimezoneOffset();
@@ -126,15 +135,33 @@ export default function FeedingDayScreen() {
       );
       setItems(res.data ?? []);
       setLoadError('');
+      setOfflineMiss(false);
+      itemsLoaded.current = true;
+      offline.reset();
+      markCached(offline, res);
       // Best effort — the picker just starts empty if this fails.
-      listLocations().then(setLocations).catch(() => {});
+      listLocations()
+        .then((rows) => {
+          markCached(offline, rows);
+          setLocations(rows);
+        })
+        .catch(() => {});
     } catch (e: any) {
       if (e?.response?.status === 401) return;
+      if (isOfflineError(e)) {
+        // No copy on this phone: "Not available offline", not an error card.
+        setOfflineMiss(true);
+        setLoadError('');
+        // A list from an earlier load is still showing: keep the bar, with its true age.
+        if (itemsLoaded.current) offline.reset({ keptOld: true });
+        return;
+      }
       setLoadError(e?.response?.data?.detail || e?.message || 'Failed to load animals');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- offline's functions are stable
   }, []);
 
   useFocusEffect(
@@ -429,6 +456,8 @@ export default function FeedingDayScreen() {
         }
       />
 
+      <OfflineBar since={offline.offlineSince} />
+
       {/* Filter chips */}
       <ScrollView
         horizontal
@@ -503,7 +532,7 @@ export default function FeedingDayScreen() {
 
       <ScrollView
         style={styles.content}
-        contentContainerStyle={styles.contentInner}
+        contentContainerStyle={[styles.contentInner, offlineMiss && !loading && items.length === 0 && { flexGrow: 1 }]}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); fetchStatus(); }} tintColor={colors.primary} />
         }
@@ -543,7 +572,11 @@ export default function FeedingDayScreen() {
           </View>
         )}
 
-        {!loading && !loadError && shown.length === 0 && (
+        {offlineMiss && !loading && items.length === 0 && (
+          <NotAvailableOffline onRetry={() => { setLoading(true); fetchStatus(); }} />
+        )}
+
+        {!loading && !loadError && !(offlineMiss && items.length === 0) && shown.length === 0 && (
           <View style={styles.emptyWrap}>
             <Text style={styles.emptyEmoji}>🍽️</Text>
             <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>Nothing here</Text>

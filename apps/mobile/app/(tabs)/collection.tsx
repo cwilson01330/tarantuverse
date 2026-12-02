@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -70,6 +70,10 @@ import { LocationRenameSheet } from '../../src/components/LocationPicker';
 import AnimalCard from '../../src/components/AnimalCard';
 import ColonyRow from '../../src/components/ColonyRow';
 import { TYPE } from '../../src/theme/tokens';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
 // Taxa that have no per-taxon list lib — fetched generically via /inverts/.
 // (scorpion/centipede/whip_spider keep their existing per-taxon fetches.)
@@ -192,6 +196,12 @@ function CollectionScreen() {
   const [premoltPredictions, setPremoltPredictions] = useState<Map<string, PremoltPrediction>>(new Map());
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  // Offline mode: the bar shows while any list on screen came from the phone's
+  // copy. `offlineMiss` = the collection failed offline with no copy, and
+  // `hasList` = a collection has been shown at least once on this visit.
+  const offline = useScreenOffline();
+  const [offlineMiss, setOfflineMiss] = useState(false);
+  const [hasList, setHasList] = useState(false);
   const [viewMode, setViewMode] = useState<'card' | 'list'>('card');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'name' | 'lastFed' | 'acquired' | 'location'>('name');
@@ -271,14 +281,31 @@ function CollectionScreen() {
   // Died archive. Mount-only fetching left both stale until a manual pull.
   useFocusEffect(
     useCallback(() => {
-      fetchInverts();
-      fetchColonies();
-      fetchArchivedColonies();
-      fetchDeceased();
-      loadFeedingStatuses();
+      void loadCollection();
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []),
   );
+
+  /** Every list on the screen. Each fetcher returns what it read, so the
+   *  offline bar can tell which of them came from the phone's copy. */
+  const loadCollection = async () => {
+    const read = await Promise.all([
+      fetchInverts(),
+      fetchColonies(),
+      fetchArchivedColonies(),
+      fetchDeceased(),
+      loadFeedingStatuses(),
+    ]);
+    // The list failed offline with no copy while an earlier one is still
+    // showing: keep the bar, with that list's true age.
+    offline.reset({ keptOld: listKeptOld.current });
+    markCached(offline, ...read.flat());
+  };
+
+  // fetchInverts: has a list ever loaded, and did the latest try fail offline
+  // with no copy (so the old list stays on screen).
+  const listLoaded = useRef(false);
+  const listKeptOld = useRef(false);
 
   /**
    * Feeding status for EVERY animal in one request.
@@ -317,8 +344,10 @@ function CollectionScreen() {
         });
       }
       setFeedingStatuses(next);
+      return res;
     } catch {
       // Non-fatal: cards fall back to no status line rather than blanking.
+      return null;
     }
   };
 
@@ -341,7 +370,7 @@ function CollectionScreen() {
    * reads (id, name, common/scientific name, sex, photo_url, taxon) is on the
    * unified row.
    */
-  const fetchInverts = async () => {
+  const fetchInverts = async (): Promise<unknown[]> => {
     try {
       const all = await listInverts();
       const of = <T,>(taxon: string) => all.filter((i) => i.taxon === taxon) as unknown as T[];
@@ -351,9 +380,22 @@ function CollectionScreen() {
       setCentipedes(of<Centipede>('centipede'));
       setWhipSpiders(of<WhipSpider>('whip_spider'));
       setOtherInverts(all.filter((i) => GENERIC_TAXA.includes(i.taxon)));
-      await fetchAllPremoltPredictions(ts);
-    } catch {
-      Alert.alert('Error', 'Failed to load your collection');
+      setHasList(true);
+      listLoaded.current = true;
+      listKeptOld.current = false;
+      setOfflineMiss(false);
+      const premolt = await fetchAllPremoltPredictions(ts);
+      return [all, premolt];
+    } catch (e) {
+      // Offline with no copy on this phone: the screen says so instead.
+      if (isOfflineError(e)) {
+        setOfflineMiss(true);
+        listKeptOld.current = listLoaded.current;
+      } else {
+        listKeptOld.current = false;
+        Alert.alert('Error', 'Failed to load your collection');
+      }
+      return [];
     } finally {
       setLoading(false);
     }
@@ -365,9 +407,12 @@ function CollectionScreen() {
   const [deceased, setDeceased] = useState<GenericInvert[]>([]);
   const fetchDeceased = async () => {
     try {
-      setDeceased(await listDeceasedInverts());
+      const rows = await listDeceasedInverts();
+      setDeceased(rows);
+      return rows;
     } catch {
       /* keep whatever we had */
+      return null;
     }
   };
 
@@ -384,9 +429,12 @@ function CollectionScreen() {
   const [archivedColonies, setArchivedColonies] = useState<ColonyListItem[]>([]);
   const fetchArchivedColonies = async () => {
     try {
-      setArchivedColonies(await listPastColonies());
+      const rows = await listPastColonies();
+      setArchivedColonies(rows);
+      return rows;
     } catch {
       /* keep whatever we had */
+      return null;
     }
   };
 
@@ -408,8 +456,10 @@ function CollectionScreen() {
     try {
       const rows = await listColonies();
       setColonies(rows);
+      return rows;
     } catch {
       setColonies([]);
+      return null;
     }
   };
 
@@ -427,8 +477,10 @@ function CollectionScreen() {
    */
   const fetchAllPremoltPredictions = async (_tarantulasList: Tarantula[]) => {
     const predictionMap = new Map<string, PremoltPrediction>();
+    let res: unknown = null;
     try {
       const response = await apiClient.get('/premolt/dashboard');
+      res = response;
       const predictions: PremoltPrediction[] = response.data?.predictions ?? [];
       for (const p of predictions) {
         predictionMap.set(p.invert_id ?? p.tarantula_id, p);
@@ -441,6 +493,7 @@ function CollectionScreen() {
       // is its own change across every operational widget.
     }
     setPremoltPredictions(predictionMap);
+    return res;
   };
 
   /**
@@ -655,14 +708,8 @@ function CollectionScreen() {
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    await Promise.all([
-      fetchInverts(),
-      fetchColonies(),
-      fetchArchivedColonies(),
-      fetchDeceased(),
-      loadFeedingStatuses(),
-      refreshLocations(),
-    ]);
+    const [, locs] = await Promise.all([loadCollection(), refreshLocations()]);
+    markCached(offline, locs);
     setRefreshing(false);
   }, []);
 
@@ -692,6 +739,7 @@ function CollectionScreen() {
         `/inverts/${animalId}/feeding-stats`,
         { params: { tz_offset_minutes: tzOffset } },
       );
+      markCached(offline, response);
       setFeedingStatuses((prev) => {
         const next = new Map(prev);
         next.set(animalId, {
@@ -2015,7 +2063,8 @@ function CollectionScreen() {
       try {
         await renameLocation(oldName, newName);
         setRenameTarget(null);
-        await Promise.all([loadFeedingStatuses(), fetchColonies(), refreshLocations()]);
+        const read = await Promise.all([loadFeedingStatuses(), fetchColonies(), refreshLocations()]);
+        markCached(offline, ...read);
       } catch (e: any) {
         Alert.alert('Could not rename', e?.response?.data?.detail || e?.message || 'Something went wrong.');
       }
@@ -2144,7 +2193,11 @@ function CollectionScreen() {
         ) : null}
       </AppHeader>
 
-      {taxonFilter === 'archived' ? (
+      <OfflineBar since={offline.offlineSince} />
+
+      {offlineMiss && !hasList ? (
+        <NotAvailableOffline onRetry={onRefresh} />
+      ) : taxonFilter === 'archived' ? (
         <ArchivedColonies
           items={archivedColonies}
           search={searchQuery}

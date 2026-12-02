@@ -40,6 +40,10 @@ import { FIRST_FEEDING_COPY, feedingStatusText } from '../../src/lib/first-feedi
 import { FirstFeedingCard } from '../../src/components/FirstFeedingCard';
 import { NotificationAskSheet, useNotificationAsk } from '../../src/components/NotificationAskSheet';
 import { useFeatures } from '../../src/hooks/useFeatures';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
 /** "Good morning" / "Good afternoon" / "Good evening" from the device clock. */
 function timeGreeting(): string {
@@ -238,6 +242,10 @@ function DashboardHubScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [tourChecked, setTourChecked] = useState(false);
+  // Offline mode: the bar shows while any data on Home came from the phone's
+  // copy; `offlineMiss` = the collection list failed offline with no copy.
+  const offline = useScreenOffline();
+  const [offlineMiss, setOfflineMiss] = useState(false);
 
   // Cross-taxon collection total — falls back to tarantulas.length if the
   // /inverts/ count failed to load.
@@ -333,24 +341,38 @@ function DashboardHubScreen() {
       // calendar-day metrics (days_since_last_feeding). Cheap to send
       // even to endpoints that ignore it.
       const tzOffset = new Date().getTimezoneOffset();
+      let invertsOfflineMiss = false;
+      // A piece failed OFFLINE with no copy: whatever it showed before stays.
+      let keptOld = false;
+      const keep = (e: unknown) => {
+        if (isOfflineError(e)) keptOld = true;
+        return null;
+      };
       // No separate /tarantulas/ call (2026-10-20): the unified list below
       // already holds every tarantula (same ids), so the legacy list was a
       // second request for a subset of the same rows.
       const [enclosuresRes, statsRes, invertsRes, coloniesRes, feedersRes] = await Promise.all([
-        apiClient.get('/enclosures/', { params: { tz_offset_minutes: tzOffset } }).catch(() => null),
+        apiClient.get('/enclosures/', { params: { tz_offset_minutes: tzOffset } }).catch(keep),
         // tz_offset_minutes (JS sign) makes the response's dates the keeper's
         // local days, which the Insights card's "today / 3 days ago" reads.
-        apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch(() => null),
+        apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch(keep),
         // Unified inverts list = the whole cross-taxon collection
         // (tarantulas are mirrored in, plus scorpions / centipedes /
         // whip spiders). Drives the true "My Collection" total.
-        apiClient.get('/inverts/').catch(() => null),
+        apiClient.get('/inverts/').catch((e) => {
+          if (isOfflineError(e)) { invertsOfflineMiss = true; keptOld = true; }
+          return null;
+        }),
         // Colony mode (ADR-010) — population entries for the Colonies card.
         listColonies().catch(() => [] as ColonyListItem[]),
         // Feeder stock for the stat strip. No dedicated total endpoint —
         // the handoff calls for summing the existing list client-side.
-        apiClient.get('/feeder-colonies/').catch(() => null),
+        apiClient.get('/feeder-colonies/').catch(keep),
       ]);
+      // Full load: the bar reflects exactly what this load showed.
+      offline.reset({ keptOld });
+      markCached(offline, enclosuresRes, statsRes, invertsRes, coloniesRes, feedersRes);
+      setOfflineMiss(invertsOfflineMiss);
 
       if (Array.isArray(invertsRes?.data)) {
         const ts = (invertsRes.data as any[]).filter((i) => i?.taxon === 'tarantula') as Tarantula[];
@@ -419,9 +441,14 @@ function DashboardHubScreen() {
   const refreshWhoNeedsMe = async () => {
     const tzOffset = new Date().getTimezoneOffset();
     const [statsRes] = await Promise.all([
-      apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch(() => null),
+      apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch((e) => {
+        // Offline with no copy: what's on screen stays, with its true age.
+        if (isOfflineError(e)) offline.reset({ keptOld: true });
+        return null;
+      }),
       fetchAllFeedingStatuses(),
     ]);
+    markCached(offline, statsRes);
     if (statsRes?.data) applyCollectionStats(statsRes.data as CollectionAnalytics);
   };
 
@@ -438,13 +465,15 @@ function DashboardHubScreen() {
         `/inverts/feeding-status`,
         { params: { tz_offset_minutes: tzOffset } },
       );
+      markCached(offline, response);
       const rows = response.data ?? [];
       setFeedingStatusItems(rows);
       // After statuses load: the one-time "due" ask, only if something is due.
       // (The hook decides whether it has been asked already.)
       ask.maybeAskWhenDue(rows.some((r) => r.is_overdue));
-    } catch {
+    } catch (e) {
       // leave prior items in place on transient failure
+      if (isOfflineError(e)) offline.reset({ keptOld: true });
     }
   };
 
@@ -457,6 +486,7 @@ function DashboardHubScreen() {
     const predictionMap = new Map<string, PremoltPrediction>();
     try {
       const response = await apiClient.get('/premolt/dashboard');
+      markCached(offline, response);
       const predictions: PremoltPrediction[] = response.data?.predictions ?? [];
       for (const p of predictions) {
         predictionMap.set(p.invert_id ?? p.tarantula_id, p);
@@ -993,6 +1023,16 @@ function DashboardHubScreen() {
     );
   }
 
+  // Offline with no copy of the collection on this phone: say so, rather than
+  // the "add your first animal" welcome a keeper with animals would get.
+  if (offlineMiss && totalAnimals === null) {
+    return (
+      <View style={[styles.container, { paddingTop: insets.top }]}>
+        <NotAvailableOffline onRetry={onRefresh} />
+      </View>
+    );
+  }
+
   // Empty state — gated on the whole collection, not just tarantulas, so
   // a keeper who owns only scorpions/centipedes/whip spiders doesn't get
   // told to add their "first tarantula."
@@ -1092,6 +1132,8 @@ function DashboardHubScreen() {
           </View>
         </View>
       </LinearGradient>
+
+      <OfflineBar since={offline.offlineSince} />
 
       <ScrollView
         contentContainerStyle={styles.scrollContent}

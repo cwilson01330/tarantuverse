@@ -18,6 +18,11 @@ import {
   shareSpecies,
 } from '../../src/components/caresheet';
 import { useShortlistToggle } from '../../src/hooks/useShortlistToggle';
+import { apiClient } from '../../src/services/api';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
 interface Species {
   id: string;
@@ -100,6 +105,10 @@ export default function SpeciesDetailScreen() {
   const [species, setSpecies] = useState<Species | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // Offline mode: bar when the sheet came from the phone's copy; `offlineMiss`
+  // = it failed offline and was never viewed on this phone.
+  const offline = useScreenOffline();
+  const [offlineMiss, setOfflineMiss] = useState(false);
   // `id` is the invert_species id for shortlist purposes — the tarantula
   // catalog is mirrored into invert_species with the same primary key by the
   // ADR-005 backfill, so one shortlist table serves every taxon.
@@ -119,16 +128,17 @@ export default function SpeciesDetailScreen() {
 
   const fetchSpecies = async () => {
     try {
-      const response = await fetch(`${process.env.EXPO_PUBLIC_API_URL}/api/v1/species/${id}`);
-
-      if (!response.ok) {
-        throw new Error('Species not found');
-      }
-
-      const data = await response.json();
-      setSpecies(data);
+      // Through apiClient (was a bare fetch) so the offline read cache sees it.
+      // Same URL; the route is public, so the token it now carries changes nothing.
+      const response = await apiClient.get(`/species/${id}`);
+      offline.reset();
+      markCached(offline, response);
+      setOfflineMiss(false);
+      setSpecies(response.data);
     } catch (err: any) {
-      setError(err.message || 'Failed to load species');
+      if (isOfflineError(err)) setOfflineMiss(true);
+      // Any HTTP error read as "not found" before, as it still does.
+      else setError(err?.response ? 'Species not found' : err?.message || 'Failed to load species');
     } finally {
       setLoading(false);
     }
@@ -186,6 +196,25 @@ export default function SpeciesDetailScreen() {
     );
   }
 
+  if (!species && offlineMiss) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={['top']}>
+        <View style={[styles.header, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
+          <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+            <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Species</Text>
+        </View>
+        <NotAvailableOffline
+          onRetry={() => {
+            setLoading(true);
+            void fetchSpecies();
+          }}
+        />
+      </SafeAreaView>
+    );
+  }
+
   if (error || !species) {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]} edges={['top']}>
@@ -234,6 +263,8 @@ export default function SpeciesDetailScreen() {
           bookmarkBusy={bookmarkBusy}
           colors={colors}
         />
+
+        <OfflineBar since={offline.offlineSince} />
 
         {/* The CC-BY photo credit moved INTO the header's full-screen photo
             viewer, so it travels with the image rather than sitting under a
