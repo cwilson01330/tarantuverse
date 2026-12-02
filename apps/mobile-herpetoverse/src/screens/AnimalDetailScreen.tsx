@@ -30,7 +30,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../contexts/ThemeContext';
 import { AppHeader } from '../components/AppHeader';
 import { HeaderBackButton } from '../components/HeaderBackButton';
@@ -55,6 +55,10 @@ import {
   Section,
 } from '../components/reptile-detail/ReptileDetailShared';
 import { AnimalHero } from '../components/reptile-detail/AnimalHero';
+import { OfflineBar } from '../components/OfflineBar';
+import { NotAvailableOffline } from '../components/NotAvailableOffline';
+import { isOfflineError } from '../lib/offline/detect';
+import { markCached, useScreenOffline } from '../lib/offline/state';
 import PhotoTimeline from '../components/PhotoTimeline';
 import CostOfKeepingCard from '../components/CostOfKeepingCard';
 import { AnimalTimeline } from '../components/reptile-detail/AnimalTimeline';
@@ -97,7 +101,13 @@ function taxonGlyph(taxon: Animal['taxon']): string {
 export function AnimalDetailScreen() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { colors } = useTheme();
+  const { colors, layout } = useTheme();
+  const insets = useSafeAreaInsets();
+  // Offline mode: the bar shows while any piece on screen came from the
+  // phone's copy; `notAvailable` = the animal failed offline with no copy.
+  const offline = useScreenOffline();
+  const { markFromCache, reset: resetOffline } = offline;
+  const [notAvailable, setNotAvailable] = useState(false);
 
   const [animal, setAnimal] = useState<Animal | null>(null);
   const [animalError, setAnimalError] = useState<string | null>(null);
@@ -195,11 +205,29 @@ export function AnimalDetailScreen() {
     if (eventsR.status === 'fulfilled') setEvents(eventsR.value);
     setEventsError(eventsR.status === 'rejected');
 
+    // Full reload: everything shown is fresh unless the marks say it came from
+    // the phone's copy. A piece that failed OFFLINE with no copy keeps its old
+    // data on screen, so the bar then shows that data's real age.
+    const settled = [animalR, weightsR, feedingsR, shedsR, photosR, eventsR];
+    resetOffline({
+      keptOld: settled.some((r) => r.status === 'rejected' && isOfflineError(r.reason)),
+    });
+    markCached(
+      { markFromCache },
+      ...settled.map((r) => (r.status === 'fulfilled' ? r.value : null)),
+    );
+
     if (animalR.status === 'fulfilled') {
       setAnimal(animalR.value);
       setAnimalError(null);
+      setNotAvailable(false);
+    } else if (isOfflineError(animalR.reason)) {
+      // Offline and this phone has no copy: say so instead of an error.
+      setAnimalError(null);
+      setNotAvailable(true);
     } else {
       setAnimalError("Couldn't load this reptile.");
+      setNotAvailable(false);
     }
     if (weightsR.status === 'fulfilled') setWeights(weightsR.value);
     if (feedingsR.status === 'fulfilled') setFeedings(feedingsR.value);
@@ -218,6 +246,7 @@ export function AnimalDetailScreen() {
         .then((t) => {
           setTrend(t);
           setTrendFailed(false);
+          markCached({ markFromCache }, t);
         })
         .catch(() => {
           setTrend(null);
@@ -227,7 +256,7 @@ export function AnimalDetailScreen() {
       setTrend(null);
       setTrendFailed(false);
     }
-  }, [id]);
+  }, [id, resetOffline, markFromCache]);
 
   const undoDied = useCallback(async () => {
     if (!animal || reviving) return;
@@ -287,6 +316,17 @@ export function AnimalDetailScreen() {
       </SafeAreaView>
     );
   }
+  if (notAvailable && !animal) {
+    return (
+      <SafeAreaView
+        edges={['left', 'right', 'bottom']}
+        style={[styles.safeArea, { backgroundColor: colors.background }]}
+      >
+        <AppHeader title="Reptile" leftAction={<HeaderBackButton />} />
+        <NotAvailableOffline onRetry={() => void onRefresh()} />
+      </SafeAreaView>
+    );
+  }
   if (animalError && !animal) {
     return (
       <SafeAreaView
@@ -306,7 +346,13 @@ export function AnimalDetailScreen() {
       style={[styles.safeArea, { backgroundColor: colors.background }]}
     >
       {/* No AppHeader — the hero owns the name and the actions. The header
-          used to print the same name ~100px above the hero's copy of it. */}
+          used to print the same name ~100px above the hero's copy of it.
+          Full-bleed screen with no header: the offline bar takes the
+          status-bar inset itself, and the hero's own buttons then skip theirs. */}
+      <OfflineBar
+        since={offline.offlineSince}
+        style={{ paddingTop: insets.top + layout.spacing.xs }}
+      />
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         refreshControl={
@@ -332,6 +378,7 @@ export function AnimalDetailScreen() {
           onOpenGallery={() =>
             router.push(`/reptile/photos/${animal.id}` as never)
           }
+          topInsetHandled={offline.offlineSince !== null}
         />
 
         <View style={styles.belowHero}>

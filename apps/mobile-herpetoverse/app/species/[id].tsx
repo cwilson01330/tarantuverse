@@ -19,7 +19,7 @@
  */
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -39,6 +39,10 @@ import { AppHeader } from '../../src/components/AppHeader';
 import { HeaderBackButton } from '../../src/components/HeaderBackButton';
 import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { FormErrorBanner } from '../../src/components/forms/FormPrimitives';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { cacheAtOf } from '../../src/lib/offline/state';
 import {
   CARE_LEVEL_LABELS,
   type ReptileSpecies,
@@ -138,6 +142,13 @@ function SpeciesDetailScreen() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
+  // Offline mode: when the care sheet came from the phone's copy, the bar says
+  // how old it is; `notAvailable` = offline and this phone has no copy.
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
+  const [notAvailable, setNotAvailable] = useState(false);
+  // When the sheet on screen was last loaded successfully (and for which id),
+  // so an offline refresh miss can show its true age.
+  const lastLoad = useRef<{ id: string; at: number } | null>(null);
 
   const fetchSpecies = useCallback(async () => {
     if (!id) return;
@@ -145,8 +156,21 @@ function SpeciesDetailScreen() {
       const data = await getReptileSpecies(id);
       setSpecies(data);
       setLoadError(null);
-    } catch {
-      setLoadError("Couldn't load this care sheet. Pull down to retry.");
+      setNotAvailable(false);
+      lastLoad.current = { id, at: Date.now() };
+      setCachedAt(cacheAtOf(data));
+    } catch (e) {
+      if (isOfflineError(e)) {
+        // Offline with no copy: say so instead of an error. A sheet already on
+        // screen stays (its bar keeps showing the age it was loaded).
+        setNotAvailable(true);
+        setLoadError(null);
+        const last = lastLoad.current;
+        if (last && last.id === id) setCachedAt((prev) => prev ?? last.at);
+      } else {
+        setLoadError("Couldn't load this care sheet. Pull down to retry.");
+        setNotAvailable(false);
+      }
     }
   }, [id]);
 
@@ -184,6 +208,18 @@ function SpeciesDetailScreen() {
     );
   }
 
+  if (notAvailable && !species) {
+    return (
+      <SafeAreaView
+        edges={['left', 'right', 'bottom']}
+        style={[styles.safeArea, { backgroundColor: colors.background }]}
+      >
+        <AppHeader title="Care sheet" leftAction={<HeaderBackButton />} />
+        <NotAvailableOffline onRetry={() => { setLoading(true); fetchSpecies().finally(() => setLoading(false)); }} />
+      </SafeAreaView>
+    );
+  }
+
   if (loadError && !species) {
     return (
       <SafeAreaView
@@ -209,6 +245,7 @@ function SpeciesDetailScreen() {
         title={species.common_names[0] || species.scientific_name}
         leftAction={<HeaderBackButton />}
       />
+      <OfflineBar since={cachedAt} />
       <ScrollView
         contentContainerStyle={styles.scroll}
         refreshControl={

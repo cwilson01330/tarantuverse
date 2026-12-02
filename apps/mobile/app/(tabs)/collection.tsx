@@ -289,6 +289,7 @@ function CollectionScreen() {
   /** Every list on the screen. Each fetcher returns what it read, so the
    *  offline bar can tell which of them came from the phone's copy. */
   const loadCollection = async () => {
+    sideKeptOld.current = false;
     const read = await Promise.all([
       fetchInverts(),
       fetchColonies(),
@@ -298,7 +299,7 @@ function CollectionScreen() {
     ]);
     // The list failed offline with no copy while an earlier one is still
     // showing: keep the bar, with that list's true age.
-    offline.reset({ keptOld: listKeptOld.current });
+    offline.reset({ keptOld: listKeptOld.current || sideKeptOld.current });
     markCached(offline, ...read.flat());
   };
 
@@ -306,6 +307,10 @@ function CollectionScreen() {
   // with no copy (so the old list stays on screen).
   const listLoaded = useRef(false);
   const listKeptOld = useRef(false);
+  // Colonies / archived colonies / Died: a list that was already loaded and
+  // failed OFFLINE with no copy stays on screen, so the bar must show its age.
+  const sideLoaded = useRef({ colonies: false, archived: false, deceased: false });
+  const sideKeptOld = useRef(false);
 
   /**
    * Feeding status for EVERY animal in one request.
@@ -393,6 +398,7 @@ function CollectionScreen() {
         listKeptOld.current = listLoaded.current;
       } else {
         listKeptOld.current = false;
+        setOfflineMiss(false);
         Alert.alert('Error', 'Failed to load your collection');
       }
       return [];
@@ -409,9 +415,11 @@ function CollectionScreen() {
     try {
       const rows = await listDeceasedInverts();
       setDeceased(rows);
+      sideLoaded.current.deceased = true;
       return rows;
-    } catch {
+    } catch (e) {
       /* keep whatever we had */
+      if (isOfflineError(e) && sideLoaded.current.deceased) sideKeptOld.current = true;
       return null;
     }
   };
@@ -431,9 +439,11 @@ function CollectionScreen() {
     try {
       const rows = await listPastColonies();
       setArchivedColonies(rows);
+      sideLoaded.current.archived = true;
       return rows;
-    } catch {
+    } catch (e) {
       /* keep whatever we had */
+      if (isOfflineError(e) && sideLoaded.current.archived) sideKeptOld.current = true;
       return null;
     }
   };
@@ -456,9 +466,16 @@ function CollectionScreen() {
     try {
       const rows = await listColonies();
       setColonies(rows);
+      sideLoaded.current.colonies = true;
       return rows;
-    } catch {
-      setColonies([]);
+    } catch (e) {
+      if (isOfflineError(e)) {
+        // Offline with no copy: keep the colonies already on screen.
+        if (sideLoaded.current.colonies) sideKeptOld.current = true;
+        else setColonies([]);
+      } else {
+        setColonies([]);
+      }
       return null;
     }
   };

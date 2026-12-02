@@ -14,6 +14,7 @@
  * the cache, with the age of the OLDEST piece. One fresh request elsewhere
  * doesn't clear it; a full reload where nothing came from the cache does.
  */
+// ---- shared below: keep identical in both copies ----
 import { useCallback, useRef, useState } from 'react';
 
 const cachedData = new WeakMap<object, number>();

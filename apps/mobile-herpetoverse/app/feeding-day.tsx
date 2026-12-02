@@ -15,7 +15,7 @@
  * colors/layout — this app is dark-first; #0B0B0B is the on-primary text
  * color used everywhere (matches the collection FAB + empty-state CTA).
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -47,6 +47,10 @@ import {
   type AnimalFeedingStatus,
 } from '../src/lib/animals';
 import { LocationSheet } from '../src/components/LocationPicker';
+import { OfflineBar } from '../src/components/OfflineBar';
+import { NotAvailableOffline } from '../src/components/NotAvailableOffline';
+import { isOfflineError } from '../src/lib/offline/detect';
+import { markCached, useScreenOffline } from '../src/lib/offline/state';
 import { maybeRequestReview, noteReviewBlockingError } from '../src/lib/reviewPrompt';
 import { FIRST_FEEDING_COPY, feedingStatusText } from '../src/lib/first-feeding';
 import {
@@ -102,6 +106,12 @@ function FeedingDayScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState('');
+  // Offline mode: the bar shows while any piece on screen came from the
+  // phone's copy; `notAvailable` = the list failed offline with no copy.
+  const offline = useScreenOffline();
+  const { markFromCache, reset: resetOffline } = offline;
+  const [notAvailable, setNotAvailable] = useState(false);
+  const itemsLoaded = useRef(false);
   const [filter, setFilter] = useState<FilterKey>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
@@ -136,10 +146,23 @@ function FeedingDayScreen() {
       const rows = await listAnimalFeedingStatus(tz);
       setItems(rows ?? []);
       setLoadError('');
-      refreshLocations();
+      setNotAvailable(false);
+      itemsLoaded.current = true;
+      resetOffline();
+      markCached({ markFromCache }, rows);
+      void refreshLocations().then((locs) => markCached({ markFromCache }, locs));
     } catch (e: any) {
       // 401 → interceptor already handles logout; stay quiet.
       if (e?.response?.status === 401) return;
+      if (isOfflineError(e)) {
+        // Offline with no copy: keep what is on screen (the bar shows its
+        // real age), or say "Not available offline" when there is nothing.
+        setLoadError('');
+        if (itemsLoaded.current) resetOffline({ keptOld: true });
+        else setNotAvailable(true);
+        return;
+      }
+      setNotAvailable(false);
       setLoadError(
         e?.response?.data?.detail || e?.message || 'Failed to load animals',
       );
@@ -147,7 +170,7 @@ function FeedingDayScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [refreshLocations]);
+  }, [refreshLocations, resetOffline, markFromCache]);
 
   useFocusEffect(
     useCallback(() => {
@@ -441,6 +464,7 @@ function FeedingDayScreen() {
           </TouchableOpacity>
         }
       />
+      <OfflineBar since={offline.offlineSince} />
 
       {/* Filter chips */}
       <ScrollView
@@ -530,7 +554,7 @@ function FeedingDayScreen() {
 
       <ScrollView
         style={styles.content}
-        contentContainerStyle={styles.contentInner}
+        contentContainerStyle={[styles.contentInner, notAvailable && { flexGrow: 1 }]}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -590,7 +614,17 @@ function FeedingDayScreen() {
           </View>
         )}
 
-        {!loading && !loadError && shown.length === 0 && (
+        {!loading && notAvailable && (
+          <NotAvailableOffline
+            onRetry={() => {
+              setLoading(true);
+              setNotAvailable(false);
+              fetchStatus();
+            }}
+          />
+        )}
+
+        {!loading && !loadError && !notAvailable && shown.length === 0 && (
           <View style={styles.emptyWrap}>
             <Text style={styles.emptyEmoji}>🍽️</Text>
             <Text style={[styles.emptyTitle, { color: colors.textPrimary }]}>

@@ -27,6 +27,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -40,7 +41,7 @@ import { useRouter } from 'expo-router';
 import Constants from 'expo-constants';
 import { useAuth } from '../../src/contexts/AuthContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
-import { apiClient } from '../../src/services/api';
+import { apiClient, isSimulatingOffline, setSimulateOffline } from '../../src/services/api';
 import { restorePurchases, isIAPAvailable } from '../../src/services/iap';
 import UpgradeModal from '../../src/components/UpgradeModal';
 import { captureEvent } from '../../src/services/posthog';
@@ -79,6 +80,14 @@ function YouScreen() {
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  // Offline-mode testing aid (admins only): stored on this phone as
+  // offline_simulate_v1; signing out turns it off.
+  const isAdmin = !!(user?.is_admin || user?.is_superuser);
+  const [simulateOffline, setSimulateOfflineState] = useState(isSimulatingOffline());
+  const toggleSimulateOffline = async (on: boolean) => {
+    setSimulateOfflineState(on);
+    await setSimulateOffline(on);
+  };
   const [confirmText, setConfirmText] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [sub, setSub] = useState<SubStatus | null>(null);
@@ -374,6 +383,24 @@ function YouScreen() {
             }}
           />
         </MenuSection>
+
+        {isAdmin ? (
+          <MenuSection title="Testing (this phone)">
+            <MenuRow
+              icon="cloud-off-outline"
+              label="Simulate offline"
+              detail="Every request fails as if this phone had no connection. Turned off when you sign out."
+              accessory={
+                <Switch
+                  value={simulateOffline}
+                  onValueChange={(on) => void toggleSimulateOffline(on)}
+                  trackColor={{ false: colors.surfaceRaised, true: colors.primary }}
+                  accessibilityLabel="Simulate offline"
+                />
+              }
+            />
+          </MenuSection>
+        ) : null}
 
         <MenuSection title="Help & legal">
           <MenuRow icon="lifebuoy" label="Contact support" external

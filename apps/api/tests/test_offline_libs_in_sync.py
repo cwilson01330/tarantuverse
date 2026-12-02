@@ -20,7 +20,7 @@ HV_DIR = "apps/mobile-herpetoverse/src/lib/offline"
 MARKER = "// ---- shared below: keep identical in both copies ----"
 
 # One name per shared file, same name in both apps.
-SHARED_FILES = ["detect.ts", "cache.ts", "copy.ts", "route-engine.ts"]  # + "outbox.ts" in Task 6
+SHARED_FILES = ["detect.ts", "cache.ts", "copy.ts", "route-engine.ts", "state.ts"]  # + "outbox.ts" in Task 6
 
 # Something each shared half must contain, so an emptied file can't pass.
 EXPECTED_SYMBOLS = {
@@ -28,6 +28,7 @@ EXPECTED_SYMBOLS = {
     "cache.ts": ["createCacheStore", "KVStorage"],
     "copy.ts": ["formatCacheAge"],
     "route-engine.ts": ["matchRequest", "compileRules", "isAbsoluteUrl"],
+    "state.ts": ["useScreenOffline", "markCached"],
 }
 
 

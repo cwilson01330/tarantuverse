@@ -17,6 +17,9 @@ import {
   apiClient,
   AUTH_EXPIRED_EVENT,
   authEvents,
+  clearOfflineCache,
+  offlineAccountId,
+  setSimulateOffline,
   TOKEN_KEY,
   USER_KEY,
 } from '../services/api';
@@ -396,8 +399,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   async function logout() {
     sessionEpoch.bump();
     clearSharedCache();
+    // Whose read cache to clear below (read before the stored user goes).
+    const accountId = (await offlineAccountId()) ?? user?.id ?? null;
     await AsyncStorage.removeItem(TOKEN_KEY);
     await AsyncStorage.removeItem(USER_KEY);
+    // Offline mode: this account's read cache goes with the session (account
+    // deletion signs out through here too). Cleared AFTER the stored user is
+    // gone, so a response still in flight can't be written back afterwards.
+    // The admin "Simulate offline" switch is turned off so the next sign-in
+    // can reach the server. Neither call can throw.
+    if (accountId) await clearOfflineCache(accountId);
+    await setSimulateOffline(false);
     setToken(null);
     setUser(null);
   }

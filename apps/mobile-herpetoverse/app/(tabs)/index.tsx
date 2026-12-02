@@ -13,7 +13,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -49,6 +49,10 @@ import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { daysSince, relativeDays } from '../../src/utils/relative-days';
 import { DEFAULT_CGD_FOOD_TYPE, feedingPillColor } from '../../src/lib/cgd';
 import { LocationRenameSheet } from '../../src/components/LocationPicker';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import {
   UNASSIGNED_KEY,
   groupByLocation,
@@ -134,6 +138,13 @@ function CollectionScreen() {
   const [limits, setLimits] = useState<AnimalLimits | null>(null);
   const [partialError, setPartialError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  // Offline mode: the bar shows while any piece on screen came from the phone's
+  // copy; `animalsMissOffline` = the animals list failed offline with no copy.
+  const offline = useScreenOffline();
+  const { markFromCache, reset: resetOffline } = offline;
+  const [animalsMissOffline, setAnimalsMissOffline] = useState(false);
+  // True once the limits counter has loaded at least once on this screen.
+  const limitsLoaded = useRef(false);
   // Taxon filter — null = "All". Only taxa the keeper actually owns get
   // a chip (see ownedTaxa below), so the bar never shows empty buckets.
   const [taxonFilter, setTaxonFilter] = useState<AnimalTaxon | null>(null);
@@ -255,21 +266,50 @@ function CollectionScreen() {
     </GradientBand>
   );
 
+  const offlineBar = <OfflineBar since={offline.offlineSince} />;
+
   const fetchAll = useCallback(async () => {
+    // A failure OFFLINE (nothing cached to answer with) is remembered so the
+    // bar can show the age of what is still on screen.
+    let missedOffline = false;
+    const noteMiss = (e: unknown) => {
+      if (isOfflineError(e)) missedOffline = true;
+    };
     // Cap status for the header counter — best-effort, never blocks the
     // collection. A failure just leaves the counter hidden.
-    getAnimalLimits()
-      .then(setLimits)
-      .catch(() => setLimits(null));
-    listDeceasedAnimals()
-      .then(setDeceased)
-      .catch(() => {});
-    refreshLocations();
+    const limitsP = getAnimalLimits()
+      .then((r) => {
+        limitsLoaded.current = true;
+        setLimits(r);
+        return r as unknown;
+      })
+      .catch((e) => {
+        if (isOfflineError(e)) {
+          // Offline: keep the counter we already have. It only counts toward
+          // the bar when there was an old value to keep.
+          if (limitsLoaded.current) noteMiss(e);
+        } else {
+          limitsLoaded.current = false;
+          setLimits(null);
+        }
+        return null;
+      });
+    const deceasedP = listDeceasedAnimals()
+      .then((r) => {
+        setDeceased(r);
+        return r as unknown;
+      })
+      .catch((e) => {
+        noteMiss(e);
+        return null;
+      });
+    const locationsP = refreshLocations();
 
     // ADR-003: one unified animals endpoint — every taxon in a single
     // call. The `taxon` discriminator rides on each row.
+    let animals: Animal[] | null = null;
     try {
-      const animals = await listAnimals();
+      animals = await listAnimals();
       const merged: ReptileRow[] = animals.map((a) => ({
         id: a.id,
         name: a.name,
@@ -292,14 +332,31 @@ function CollectionScreen() {
       );
       setRows(merged);
       setPartialError(null);
-    } catch {
+      setAnimalsMissOffline(false);
+    } catch (e) {
       // Keep whatever's already on screen rather than blanking it.
       setRows((prev) => prev ?? []);
-      setPartialError(
-        "Couldn't load your collection. Pull down to retry.",
-      );
+      if (isOfflineError(e)) {
+        // Offline with no copy: the bar (old data kept) or "Not available
+        // offline" (nothing to show) says so; no "Couldn't load" banner.
+        noteMiss(e);
+        setPartialError(null);
+        setAnimalsMissOffline(true);
+      } else {
+        setAnimalsMissOffline(false);
+        setPartialError(
+          "Couldn't load your collection. Pull down to retry.",
+        );
+      }
     }
-  }, [refreshLocations]);
+    // Full reload: everything shown is fresh unless the marks say it came from
+    // the phone's copy. Not awaited by the caller (the spinner ends with the
+    // animals list, as before).
+    void Promise.all([limitsP, deceasedP, locationsP]).then(([limitsRes, deceasedRes, locsRes]) => {
+      resetOffline({ keptOld: missedOffline });
+      markCached({ markFromCache }, animals, limitsRes, deceasedRes, locsRes);
+    });
+  }, [refreshLocations, resetOffline, markFromCache]);
 
   // useFocusEffect re-fetches when the keeper returns from another screen
   // (e.g. add-reptile in Bundle 4). For now it covers tab re-focus too.
@@ -535,6 +592,7 @@ function CollectionScreen() {
         style={[styles.safeArea, { backgroundColor: colors.background }]}
       >
         {collectionHeader}
+        {offlineBar}
         <DeceasedArchive
           items={deceased}
           query={query}
@@ -556,9 +614,23 @@ function CollectionScreen() {
         style={[styles.safeArea, { backgroundColor: colors.background }]}
       >
         {collectionHeader}
+        {offlineBar}
         <View style={styles.centerContent}>
           <ActivityIndicator color={colors.primary} />
         </View>
+      </SafeAreaView>
+    );
+  }
+
+  // ---------- Offline with nothing cached ----------
+  if (rows.length === 0 && animalsMissOffline) {
+    return (
+      <SafeAreaView
+        edges={['left', 'right', 'bottom']}
+        style={[styles.safeArea, { backgroundColor: colors.background }]}
+      >
+        {collectionHeader}
+        <NotAvailableOffline onRetry={() => void onRefresh()} />
       </SafeAreaView>
     );
   }
@@ -571,6 +643,7 @@ function CollectionScreen() {
         style={[styles.safeArea, { backgroundColor: colors.background }]}
       >
         {collectionHeader}
+        {offlineBar}
         <View style={styles.emptyState}>
           <MaterialCommunityIcons
             name="snake"
@@ -622,6 +695,7 @@ function CollectionScreen() {
       style={[styles.safeArea, { backgroundColor: colors.background }]}
     >
       {collectionHeader}
+      {offlineBar}
       <FlatList
         data={listItems}
         keyExtractor={(it) => (it.kind === 'header' ? `group-${it.key}` : `${it.row.taxon}:${it.row.id}`)}

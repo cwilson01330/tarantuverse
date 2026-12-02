@@ -41,6 +41,7 @@ export function AnimalHero({
   onShare,
   onEdit,
   onOpenGallery,
+  topInsetHandled = false,
 }: {
   title: string;
   scientificName: string | null;
@@ -59,6 +60,9 @@ export function AnimalHero({
   /** Omitted when the viewer's role can't edit the animal. */
   onEdit?: () => void;
   onOpenGallery: () => void;
+  /** True when something above the hero (the offline bar) already took the
+   *  status-bar inset, so the floating buttons must not add it again. */
+  topInsetHandled?: boolean;
 }) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
@@ -107,7 +111,7 @@ export function AnimalHero({
       </View>
 
       {/* Floating actions */}
-      <View style={[styles.actions, { top: insets.top + 8 }]}>
+      <View style={[styles.actions, { top: (topInsetHandled ? 0 : insets.top) + 8 }]}>
         <CircleButton icon="arrow-left" label="Go back" onPress={onBack} />
         <View style={styles.actionsRight}>
           {onShare && <CircleButton icon="share-variant" label="Share card" onPress={onShare} />}

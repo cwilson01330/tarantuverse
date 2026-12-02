@@ -58,6 +58,10 @@ import { NotificationBell } from '../../src/components/NotificationBell';
 import { WhatsNewCard } from '../../src/components/WhatsNewCard';
 import { FirstFeedingCard } from '../../src/components/FirstFeedingCard';
 import { NotificationAskSheet, useNotificationAsk } from '../../src/components/NotificationAskSheet';
+import { OfflineBar } from '../../src/components/OfflineBar';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { feedingStatusText, firstFeedingRows } from '../../src/lib/first-feeding';
 import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { useAuth } from '../../src/contexts/AuthContext';
@@ -146,6 +150,11 @@ function DashboardScreen() {
   const [limits, setLimits] = useState<AnimalLimits | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  // Offline mode: the bar shows while any piece on screen came from the phone's
+  // copy; `animalsMissOffline` = the animals list failed offline with no copy.
+  const offline = useScreenOffline();
+  const { markFromCache, reset: resetOffline } = offline;
+  const [animalsMissOffline, setAnimalsMissOffline] = useState(false);
   // Ids currently being marked fed — disables the row's check button and
   // shows a spinner, so a double tap can't post two feedings.
   const [feeding, setFeeding] = useState<Set<string>>(new Set());
@@ -162,12 +171,30 @@ function DashboardScreen() {
     // Every call is best-effort and independent: a failure on one widget
     // hides that widget rather than breaking the hub. None depends on
     // another, so they run in parallel.
+    // A failure OFFLINE (nothing cached to answer with) is remembered so the
+    // screen can say so; any other failure stays silent, exactly as before.
+    let missedOffline = false;
+    let animalsMissed = false;
+    const soft = <T,>(p: Promise<T>, isAnimals = false): Promise<T | null> =>
+      p.catch((e) => {
+        if (isOfflineError(e)) {
+          missedOffline = true;
+          if (isAnimals) animalsMissed = true;
+        }
+        return null;
+      });
     const [animalsRes, feedingRes, limitsRes, feedersRes] = await Promise.all([
-      listAnimals().catch(() => null),
-      listAnimalFeedingStatus(tz).catch(() => null),
-      getAnimalLimits().catch(() => null),
-      listFeederStocks().catch(() => null),
+      soft(listAnimals(), true),
+      soft(listAnimalFeedingStatus(tz)),
+      soft(getAnimalLimits()),
+      soft(listFeederStocks()),
     ]);
+    // Full reload: everything shown is fresh unless the marks below say it came
+    // from the phone's copy. A piece that failed offline keeps its old data on
+    // screen, so the bar then shows that data's real age.
+    resetOffline({ keptOld: missedOffline });
+    markCached({ markFromCache }, animalsRes, feedingRes, limitsRes, feedersRes);
+    setAnimalsMissOffline(animalsMissed);
 
     if (Array.isArray(animalsRes)) {
       setAnimalCount(animalsRes.length);
@@ -212,7 +239,7 @@ function DashboardScreen() {
       );
       setLowStock(feedersRes.filter((s) => s.is_low_stock).length);
     }
-  }, [maybeAskWhenDue]);
+  }, [maybeAskWhenDue, resetOffline, markFromCache]);
 
   useFocusEffect(
     useCallback(() => {
@@ -355,6 +382,16 @@ function DashboardScreen() {
     </GradientBand>
   );
 
+  // ---------- Offline with nothing cached ----------
+  if (!loading && animalsMissOffline && animalCount === null) {
+    return (
+      <View style={[styles.container, { backgroundColor: colors.background }]}>
+        {header}
+        <NotAvailableOffline onRetry={() => void onRefresh()} />
+      </View>
+    );
+  }
+
   // ---------- Loading ----------
   if (loading) {
     return (
@@ -377,6 +414,7 @@ function DashboardScreen() {
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
       {header}
+      <OfflineBar since={offline.offlineSince} />
       <ScrollView
         contentContainerStyle={[styles.body, { paddingBottom: insets.bottom + 32 }]}
         refreshControl={
