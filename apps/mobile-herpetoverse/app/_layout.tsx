@@ -1,6 +1,6 @@
 /**
  * Root layout — wires the provider stack:
- *   ThemeProvider → AuthProvider → (stack)
+ *   PersistQueryClientProvider → ThemeProvider → AuthProvider → (stack)
  *
  * PostHog initializes once on first mount. We identify the current user
  * whenever auth state changes and reset on sign-out, so a single keeper
@@ -24,6 +24,8 @@ import { apiClient } from '../src/services/api';
 import { cancelAllFeedingReminders } from '../src/services/notifications';
 import { ReminderToast, showReminderToast } from '../src/components/ReminderToast';
 import { flushForSignedInUser, startOutboxFlushTriggers } from '../src/lib/offline/flushTriggers';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
+import { persistOptions, queryClient } from '../src/lib/query/client';
 import {
   handleNotificationResponse,
   registerReminderCategories,
@@ -220,11 +222,16 @@ export default function RootLayout() {
   // button so the app isn't permanently wedged on a blank screen.
   return (
     <ErrorBoundary scope="app-root">
-      <ThemeProvider>
-        <AuthProvider>
-          <RootLayoutContent />
-        </AuthProvider>
-      </ThemeProvider>
+      {/* TanStack Query (ADR-022): one client, its pilot queries kept on the
+          phone per account under rq_cache_v1. Only screens that call useQuery
+          use it; everything else is unchanged. */}
+      <PersistQueryClientProvider client={queryClient} persistOptions={persistOptions}>
+        <ThemeProvider>
+          <AuthProvider>
+            <RootLayoutContent />
+          </AuthProvider>
+        </ThemeProvider>
+      </PersistQueryClientProvider>
     </ErrorBoundary>
   );
 }

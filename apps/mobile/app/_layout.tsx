@@ -23,6 +23,8 @@ import {
   setupQuickActions,
 } from '../src/services/quick-actions';
 import { flushForSignedInUser, startOutboxFlushTriggers } from '../src/lib/offline/flushTriggers';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
+import { persistOptions, queryClient } from '../src/lib/query/client';
 
 /**
  * Bridges auth state into PostHog. Initializes the SDK once, then
@@ -220,11 +222,16 @@ export default function RootLayout() {
   // button so the app isn't permanently wedged on a blank screen.
   return (
     <ErrorBoundary scope="app-root">
-      <ThemeProvider>
-        <AuthProvider>
-          <RootLayoutContent />
-        </AuthProvider>
-      </ThemeProvider>
+      {/* TanStack Query (ADR-022): one client, its pilot queries kept on the
+          phone per account under rq_cache_v1. Only screens that call useQuery
+          use it; everything else is unchanged. */}
+      <PersistQueryClientProvider client={queryClient} persistOptions={persistOptions}>
+        <ThemeProvider>
+          <AuthProvider>
+            <RootLayoutContent />
+          </AuthProvider>
+        </ThemeProvider>
+      </PersistQueryClientProvider>
     </ErrorBoundary>
   );
 }

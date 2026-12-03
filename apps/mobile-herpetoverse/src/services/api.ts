@@ -215,12 +215,32 @@ export function onApiSuccess(fn: ApiSuccessListener): () => void {
 const cacheFor = (accountId: string) =>
   createCacheStore(AsyncStorage, { accountId, app: 'hv', maxEntries: OFFLINE_CACHE_MAX_ENTRIES });
 
+/**
+ * Also cleared with the read cache: the TanStack Query cache (src/lib/query/
+ * client.ts registers here, so this file never imports it).
+ */
+type CacheClearedListener = (accountId: string) => Promise<void> | void;
+const cacheClearedListeners = new Set<CacheClearedListener>();
+export function onOfflineCacheCleared(fn: CacheClearedListener): () => void {
+  cacheClearedListeners.add(fn);
+  return () => {
+    cacheClearedListeners.delete(fn);
+  };
+}
+
 /** Remove one account's cached copies (sign-out, account deletion). Never throws. */
 export async function clearOfflineCache(accountId: string): Promise<void> {
   try {
     await cacheFor(accountId).clearAccount(accountId);
   } catch (e) {
     devLog('could not clear the cache', e);
+  }
+  for (const fn of cacheClearedListeners) {
+    try {
+      await fn(accountId);
+    } catch (e) {
+      devLog('could not clear the query cache', e);
+    }
   }
 }
 

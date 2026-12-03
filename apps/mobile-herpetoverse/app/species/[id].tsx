@@ -19,7 +19,7 @@
  */
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
@@ -41,12 +41,10 @@ import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { FormErrorBanner } from '../../src/components/forms/FormPrimitives';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
-import { isOfflineError } from '../../src/lib/offline/detect';
-import { cacheAtOf } from '../../src/lib/offline/state';
+import { useApiQueryScreen } from '../../src/lib/query/useApiQueryScreen';
 import {
   CARE_LEVEL_LABELS,
   type ReptileSpecies,
-  getReptileSpecies,
 } from '../../src/lib/reptile-species';
 import { ANIMAL_TAXA, type AnimalTaxon, isAnimalTaxon } from '../../src/lib/animals';
 
@@ -138,61 +136,31 @@ function SpeciesDetailScreen() {
   // Stored inches / °F, shown in the keeper's units.
   const { units } = useUnits();
 
-  const [species, setSpecies] = useState<ReptileSpecies | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  // TanStack Query pilot (ADR-022): the same GET as before, through apiClient,
+  // keyed by routes.ts and kept on the phone. Offline it shows the copy with
+  // the bar (its true age), or "Not available offline" when this sheet was
+  // never viewed here. A refresh that hits a server error keeps the sheet.
+  const sheet = useApiQueryScreen<ReptileSpecies>(
+    id ? `/reptile-species/${encodeURIComponent(id)}` : null,
+    { keepDataOnServerError: true },
+  );
+  const species = sheet.state.kind === 'data' ? sheet.data ?? null : null;
+  const loading = sheet.state.kind === 'loading';
+  const notAvailable = sheet.state.kind === 'not-available';
+  const cachedAt = sheet.state.kind === 'data' ? sheet.state.offlineSince : null;
+  const loadError =
+    sheet.state.kind === 'error' ? "Couldn't load this care sheet. Pull down to retry." : null;
   const [refreshing, setRefreshing] = useState(false);
-  const [loading, setLoading] = useState(true);
-  // Offline mode: when the care sheet came from the phone's copy, the bar says
-  // how old it is; `notAvailable` = offline and this phone has no copy.
-  const [cachedAt, setCachedAt] = useState<number | null>(null);
-  const [notAvailable, setNotAvailable] = useState(false);
-  // When the sheet on screen was last loaded successfully (and for which id),
-  // so an offline refresh miss can show its true age.
-  const lastLoad = useRef<{ id: string; at: number } | null>(null);
-
-  const fetchSpecies = useCallback(async () => {
-    if (!id) return;
-    try {
-      const data = await getReptileSpecies(id);
-      setSpecies(data);
-      setLoadError(null);
-      setNotAvailable(false);
-      lastLoad.current = { id, at: Date.now() };
-      setCachedAt(cacheAtOf(data));
-    } catch (e) {
-      if (isOfflineError(e)) {
-        // Offline with no copy: say so instead of an error. A sheet already on
-        // screen stays (its bar keeps showing the age it was loaded).
-        setNotAvailable(true);
-        setLoadError(null);
-        const last = lastLoad.current;
-        if (last && last.id === id) setCachedAt((prev) => prev ?? last.at);
-      } else {
-        setLoadError("Couldn't load this care sheet. Pull down to retry.");
-        setNotAvailable(false);
-      }
-    }
-  }, [id]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    fetchSpecies().finally(() => {
-      if (!cancelled) setLoading(false);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [fetchSpecies]);
+  const { refetch } = sheet;
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await fetchSpecies();
+      await refetch();
     } finally {
       setRefreshing(false);
     }
-  }, [fetchSpecies]);
+  }, [refetch]);
 
   if (loading && !species) {
     return (
@@ -215,7 +183,7 @@ function SpeciesDetailScreen() {
         style={[styles.safeArea, { backgroundColor: colors.background }]}
       >
         <AppHeader title="Care sheet" leftAction={<HeaderBackButton />} />
-        <NotAvailableOffline onRetry={() => { setLoading(true); fetchSpecies().finally(() => setLoading(false)); }} />
+        <NotAvailableOffline onRetry={() => { void refetch(); }} />
       </SafeAreaView>
     );
   }

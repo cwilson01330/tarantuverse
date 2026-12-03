@@ -5,7 +5,7 @@
  * a species with a venom_severity shows the venom tier; one without shows
  * the "Harmless" treatment. feeding_mode is surfaced in Feeding.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -17,7 +17,6 @@ import { formatLengthMmRange, formatTempRange, stripUnit } from '../../src/lib/u
 import { KeeperSignalsBlock } from '../../src/components/KeeperSignalsBlock';
 import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import {
-  getInvertSpecies,
   FEEDING_MODE_LABELS,
   INVERT_TAXA,
   isGrazer,
@@ -38,8 +37,7 @@ import {
   shareSpecies,
 } from '../../src/components/caresheet';
 import { useShortlistToggle } from '../../src/hooks/useShortlistToggle';
-import { markCached, useScreenOffline } from '../../src/lib/offline/state';
-import { isOfflineError } from '../../src/lib/offline/detect';
+import { useApiQueryScreen } from '../../src/lib/query/useApiQueryScreen';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
@@ -154,35 +152,29 @@ function InvertSpeciesCareSheetScreen() {
   const { units } = useUnits();
   const insets = useSafeAreaInsets();
 
-  const [species, setSpecies] = useState<InvertSpecies | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  // Offline mode: bar when the sheet came from the phone's copy; `offlineMiss`
-  // = it failed offline and was never viewed on this phone.
-  const offline = useScreenOffline();
-  const [offlineMiss, setOfflineMiss] = useState(false);
+  // TanStack Query pilot (ADR-022): the same GET as before, through apiClient,
+  // keyed by routes.ts and kept on the phone. Offline it shows the copy with
+  // the bar, or "Not available offline" when this sheet was never viewed here.
+  const sheet = useApiQueryScreen<InvertSpecies>(id ? `/invert-species/${id}` : null);
+  const species = sheet.state.kind === 'data' ? sheet.data ?? null : null;
+  const loading = sheet.state.kind === 'loading';
+  const offlineMiss = sheet.state.kind === 'not-available';
+  const offlineSince = sheet.state.kind === 'data' ? sheet.state.offlineSince : null;
+  const error =
+    sheet.state.kind === 'error'
+      ? sheet.state.error instanceof Error
+        ? sheet.state.error.message
+        : "Couldn't load this care sheet."
+      : null;
+  const fetch = () => {
+    void sheet.refetch();
+  };
   // Enclosure open by default — the reason people open a care sheet. The
   // rest collapse, with a preview line so a closed sheet still says what's
   // inside.
   const { isBookmarked, bookmarkBusy, toggle: toggleBookmark } = useShortlistToggle(id);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ enclosure: true });
   const toggle = (k: string) => setExpanded((p) => ({ ...p, [k]: !p[k] }));
-
-  const fetch = useCallback(async () => {
-    if (!id) return;
-    setLoading(true); setError(null); setOfflineMiss(false);
-    try {
-      const sp = await getInvertSpecies(id);
-      offline.reset();
-      markCached(offline, sp);
-      setSpecies(sp);
-    } catch (err) {
-      if (isOfflineError(err)) setOfflineMiss(true);
-      else setError(err instanceof Error ? err.message : "Couldn't load this care sheet.");
-    } finally { setLoading(false); }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- offline's functions are stable
-  }, [id]);
-  useEffect(() => { fetch(); }, [fetch]);
 
   const styles = makeStyles(colors);
   if (loading) {
@@ -278,7 +270,7 @@ function InvertSpeciesCareSheetScreen() {
           colors={colors}
         />
 
-        <OfflineBar since={offline.offlineSince} />
+        <OfflineBar since={offlineSince} />
 
         <View style={styles.body}>
           <QuickStatsRow
