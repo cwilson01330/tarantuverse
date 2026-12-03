@@ -31,6 +31,7 @@ import Constants from 'expo-constants';
 import { useAuth } from '../../src/contexts/AuthContext';
 import { useTheme } from '../../src/contexts/ThemeContext';
 import { apiClient } from '../../src/services/api';
+import { deleteAccountWithOutbox } from '../../src/lib/offline/flushTriggers';
 import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { MenuRow, MenuSection } from '../../src/components/YouMenu';
 import { TYPE } from '../../src/theme/tokens';
@@ -213,9 +214,10 @@ function ProfileScreen() {
     }
     setDeleting(true);
     try {
-      await apiClient.delete('/auth/me');
+      // Sends what this phone is still holding, deletes the account, then
+      // clears this account's offline outbox + read cache and signs out.
+      await deleteAccountWithOutbox(logout);
       setShowDeleteModal(false);
-      await logout();
       router.replace('/login');
     } catch (error: any) {
       Alert.alert('Could not delete account', error.response?.data?.detail || 'Please try again, or contact support.');

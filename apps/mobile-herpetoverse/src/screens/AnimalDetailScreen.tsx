@@ -59,6 +59,8 @@ import { OfflineBar } from '../components/OfflineBar';
 import { NotAvailableOffline } from '../components/NotAvailableOffline';
 import { isOfflineError } from '../lib/offline/detect';
 import { markCached, useScreenOffline } from '../lib/offline/state';
+import { usePendingLogs } from '../lib/offline/usePendingLogs';
+import { useRefetchOnOutboxSent } from '../lib/offline/useOutboxSent';
 import PhotoTimeline from '../components/PhotoTimeline';
 import CostOfKeepingCard from '../components/CostOfKeepingCard';
 import { AnimalTimeline } from '../components/reptile-detail/AnimalTimeline';
@@ -298,6 +300,12 @@ export function AnimalDetailScreen() {
     }
   }, [fetchAll]);
 
+  // Offline outbox: this animal's entries waiting to send (listed first in
+  // History), and a reload once they are sent so the server's rows and due
+  // status replace them.
+  const { pending: pendingLogs } = usePendingLogs(id);
+  useRefetchOnOutboxSent(() => fetchAll());
+
   // Pull to refresh is a full reload, so the cost card reloads with it.
   const onPullRefresh = useCallback(async () => {
     await onRefresh();
@@ -524,6 +532,8 @@ export function AnimalDetailScreen() {
             </View>
           ) : null}
           <AnimalTimeline
+            animalId={animal.id}
+            pending={pendingLogs}
             feedings={feedings}
             weights={weights}
             sheds={sheds}

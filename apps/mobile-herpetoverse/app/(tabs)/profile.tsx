@@ -45,6 +45,7 @@ import { apiClient, isSimulatingOffline, setSimulateOffline } from '../../src/se
 import { restorePurchases, isIAPAvailable } from '../../src/services/iap';
 import UpgradeModal from '../../src/components/UpgradeModal';
 import { captureEvent } from '../../src/services/posthog';
+import { deleteAccountWithOutbox } from '../../src/lib/offline/flushTriggers';
 import { AppHeader } from '../../src/components/AppHeader';
 import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { MenuRow, MenuSection } from '../../src/components/YouMenu';
@@ -237,9 +238,13 @@ function YouScreen() {
     if (!canConfirmDelete) return;
     setDeleting(true);
     try {
-      await apiClient.delete('/auth/me');
-      captureEvent('account_deleted');
-      await logout();
+      // Offline outbox: one attempt to send what is waiting, then DELETE
+      // /auth/me, then this account's outbox + read cache are cleared and the
+      // keeper is signed out (logout below). A failed deletion clears nothing.
+      await deleteAccountWithOutbox(async () => {
+        captureEvent('account_deleted');
+        await logout();
+      });
       setDeleteOpen(false);
       setConfirmText('');
       router.replace('/login');

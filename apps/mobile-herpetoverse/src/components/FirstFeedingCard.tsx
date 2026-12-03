@@ -18,6 +18,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useTheme } from '../contexts/ThemeContext';
 import { createFeeding } from '../lib/animals';
+import { notifyQueued } from '../lib/offline/logs';
+import { useAttemptIds } from '../lib/offline/attempts';
+import { showReminderToast } from './ReminderToast';
 import { FIRST_FEEDING_COPY, nudgeHidden } from '../lib/first-feeding';
 import { TYPE } from '../theme/type';
 import { LastFedSheet } from './LastFedSheet';
@@ -38,6 +41,9 @@ export function FirstFeedingCard({ items, onLogged }: FirstFeedingCardProps) {
   // Animals logged from this card: dropped at once, without waiting for the
   // caller's refresh to come back (which can take a second on a slow link).
   const [logged, setLogged] = useState<ReadonlySet<string>>(() => new Set());
+  // Same animal + same day pressed again (or retried after an error) reuses
+  // the client_id, so it can only ever leave one feeding.
+  const attempts = useAttemptIds();
 
   useEffect(() => {
     let alive = true;
@@ -68,11 +74,19 @@ export function FirstFeedingCard({ items, onLogged }: FirstFeedingCardProps) {
       if (!active) return;
       // Throws on failure: LastFedSheet shows the error and stays open.
       const id = active.id;
-      await createFeeding(id, { fed_at: iso, accepted: true });
-      setLogged((prev) => new Set(prev).add(id));
-      onLogged();
+      const key = `${id}|${iso}`;
+      try {
+        // Online: today's POST plus a client_id. Offline: kept on this phone
+        // (NotSavedError if it can't be), and the card still drops the row.
+        const res = await createFeeding(id, { fed_at: iso, accepted: true }, { clientId: attempts.idFor(key) });
+        setLogged((prev) => new Set(prev).add(id));
+        if (res.queued) notifyQueued(res, showReminderToast);
+        else onLogged();
+      } finally {
+        attempts.settle(key);
+      }
     },
-    [active, onLogged],
+    [active, onLogged, attempts],
   );
 
   const shown = items.filter((item) => !logged.has(item.id));

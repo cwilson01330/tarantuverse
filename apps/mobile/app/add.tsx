@@ -450,6 +450,8 @@ function AddScreen() {
 
   /** Non-fatal by design: the animal is saved either way, and failing the
    *  whole add over a log would be a far worse trade. */
+  // Posts directly (not through queueLog) on purpose: it runs right after an
+  // ONLINE create, so there is nothing to queue; a failure is simply skipped.
   const seedFirstFeeding = async (path: string) => {
     if (mode !== 'individual') return;
     // Local noon of the chosen day; null for "Not sure" (nothing is logged).

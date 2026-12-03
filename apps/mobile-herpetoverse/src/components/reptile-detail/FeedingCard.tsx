@@ -22,6 +22,12 @@
  * Co-keepers: logging needs `canLog`; pause and schedule need `canKeep`.
  * The API enforces both; this only hides what would fail.
  *
+ * Offline (outbox): Fed goes through createFeeding / quickFeedAnimal, which
+ * keep the entry on this phone when there is no connection. While an
+ * accepted feeding waits to send, the verdict reads "Fed · waiting to send"
+ * instead of a due claim (the paused verdict stays); the server recalculates
+ * once it is sent.
+ *
  * Hermes-prod safety: static JSX branches only.
  */
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -47,6 +53,11 @@ import {
 import { DEFAULT_CGD_FOOD_TYPE } from '../../lib/cgd';
 import { type FeedingStatus, fetchFeedingStatus } from '../../lib/feeding-status';
 import { daysSince } from '../../utils/relative-days';
+import { NotSavedError, notifyQueued } from '../../lib/offline/logs';
+import { useAttemptIds } from '../../lib/offline/attempts';
+import { usePendingLogs } from '../../lib/offline/usePendingLogs';
+import { FED_WAITING, QUEUED_TOAST, isFedWhilePending } from '../../lib/offline/pending';
+import { showReminderToast } from '../ReminderToast';
 
 type Tone = 'danger' | 'warning' | 'success' | 'info' | 'muted';
 type IconName = keyof typeof MaterialCommunityIcons.glyphMap;
@@ -88,6 +99,10 @@ export function FeedingCard({
   const [suggestion, setSuggestion] = useState<PreySuggestion | null>(null);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Offline outbox: one client_id per button press (double-tap protection),
+  // and this animal's waiting feedings.
+  const feedAttempts = useAttemptIds();
+  const { pending: pendingLogs } = usePendingLogs(animal.id);
 
   const load = useCallback(async () => {
     setFailed(false);
@@ -149,8 +164,12 @@ export function FeedingCard({
     );
   }
 
-  const verdict = describe(status, animal);
   const paused = status.status === 'paused';
+  // A meal waiting to send: no due / overdue claim until the server has it.
+  const verdict: Verdict =
+    !paused && isFedWhilePending(animal.id, pendingLogs)
+      ? { tone: 'muted', icon: 'cloud-upload-outline', headline: FED_WAITING, detail: QUEUED_TOAST }
+      : describe(status, animal);
 
   // ── reasoning line — only facts we actually hold ──────────────────────────
   const lastAccepted = [...feedings]
@@ -189,21 +208,32 @@ export function FeedingCard({
   const logNow = async () => {
     if (busy) return;
     setBusy(true);
+    const key = `${animal.id}|${animal.feeds_on_cgd ? 'cgd' : 'fed'}`;
     try {
-      if (animal.feeds_on_cgd) {
-        await createFeeding(animal.id, {
-          fed_at: new Date().toISOString(),
-          food_type: DEFAULT_CGD_FOOD_TYPE,
-          accepted: true,
-        });
-      } else {
-        // Server reuses the last meal's type and size.
-        await quickFeedAnimal(animal.id);
-      }
-      await onLogged();
-    } catch {
-      Alert.alert("That didn't save", 'Something went wrong. Please try again in a moment.');
+      const clientId = feedAttempts.idFor(key);
+      const res = animal.feeds_on_cgd
+        ? await createFeeding(
+            animal.id,
+            {
+              fed_at: new Date().toISOString(),
+              food_type: DEFAULT_CGD_FOOD_TYPE,
+              accepted: true,
+            },
+            { clientId },
+          )
+        : // Server reuses the last meal's type and size.
+          await quickFeedAnimal(animal.id, { clientId });
+      // Kept on this phone: the verdict and history show it waiting; a
+      // refetch now would only read the phone's copy.
+      if (res.queued) notifyQueued(res, showReminderToast);
+      else await onLogged();
+    } catch (e) {
+      Alert.alert(
+        "That didn't save",
+        e instanceof NotSavedError ? e.message : 'Something went wrong. Please try again in a moment.',
+      );
     } finally {
+      feedAttempts.settle(key);
       setBusy(false);
     }
   };

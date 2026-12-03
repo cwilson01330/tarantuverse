@@ -102,6 +102,7 @@ apiClient.interceptors.response.use(
         const expiredAccount = await offlineAccountId();
         await AsyncStorage.removeItem(TOKEN_KEY);
         await AsyncStorage.removeItem(USER_KEY);
+        accountMirror = null;
         // A forced sign-out ends the session like a logout does: this account's
         // offline copies go too (fire-and-forget; clearOfflineCache never throws).
         if (expiredAccount) void clearOfflineCache(expiredAccount);
@@ -171,14 +172,43 @@ export async function setSimulateOffline(on: boolean): Promise<void> {
  * out, which means no cache reads or writes.
  */
 export async function offlineAccountId(): Promise<string | null> {
+  let found: string | null = null;
   try {
     const raw = await AsyncStorage.getItem(USER_KEY);
-    if (!raw) return null;
-    const id = (JSON.parse(raw) as { id?: unknown } | null)?.id;
-    return typeof id === 'string' && id ? id : null;
+    if (raw) {
+      const id = (JSON.parse(raw) as { id?: unknown } | null)?.id;
+      found = typeof id === 'string' && id ? id : null;
+    }
   } catch {
-    return null;
+    found = null;
   }
+  accountMirror = found;
+  return found;
+}
+
+/**
+ * Last account `offlineAccountId()` read (null after a 401 sign-out or before
+ * any read). Synchronous, for the outbox's `isCurrent` check, which runs
+ * between sends. It can only lag towards null or the previous read, so the
+ * outbox flush also re-reads storage before each send (flushTriggers.ts).
+ */
+let accountMirror: string | null = null;
+export function signedInAccountIdSync(): string | null {
+  return accountMirror;
+}
+
+/**
+ * Called after every real 2xx answer (never a cached one). The outbox uses it
+ * to send waiting entries once requests succeed again (flushTriggers.ts).
+ * A listener can never change a request's outcome.
+ */
+type ApiSuccessListener = (config: InternalAxiosRequestConfig) => void;
+const successListeners = new Set<ApiSuccessListener>();
+export function onApiSuccess(fn: ApiSuccessListener): () => void {
+  successListeners.add(fn);
+  return () => {
+    successListeners.delete(fn);
+  };
 }
 
 const cacheFor = (accountId: string) =>
@@ -241,7 +271,16 @@ async function storeResponse(config: InternalAxiosRequestConfig, data: unknown):
 
 apiClient.interceptors.response.use(
   (response) => {
-    if (response.config) void storeResponse(response.config, response.data);
+    if (response.config) {
+      void storeResponse(response.config, response.data);
+      successListeners.forEach((fn) => {
+        try {
+          fn(response.config);
+        } catch (e) {
+          devLog('a success listener failed', e);
+        }
+      });
+    }
     return response;
   },
   async (error) => {

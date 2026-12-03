@@ -39,6 +39,8 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
 import type { FeedingLog, ShedLog, WeightLog } from '../../lib/animals';
 import { attribution } from '../../lib/co-keepers';
+import type { OutboxEntry } from '../../lib/offline/outbox';
+import { WAITING_TO_SEND, entryTime, pendingFeedingLabel, pendingFeedingsFor } from '../../lib/offline/pending';
 
 export type TimelineKind = 'feeding' | 'weight' | 'shed';
 
@@ -60,6 +62,8 @@ interface TimelineEntry {
   trailing?: string;
   /** Colour for `trailing`; falls back to textTertiary. */
   trailingTone?: 'success' | 'danger' | 'muted';
+  /** Saved on this phone, not sent yet (offline outbox): shown first, never editable. */
+  pending?: boolean;
 }
 
 /**
@@ -131,6 +135,8 @@ const META: Record<
 };
 
 const PAGE = 8;
+/** Stable default, so the merge below isn't redone on every render. */
+const NO_PENDING: OutboxEntry[] = [];
 
 export function AnimalTimeline({
   feedings,
@@ -139,6 +145,8 @@ export function AnimalTimeline({
   onOpen,
   onShare,
   canChange = () => true,
+  animalId,
+  pending = NO_PENDING,
 }: {
   feedings: FeedingLog[];
   weights: WeightLog[];
@@ -150,6 +158,10 @@ export function AnimalTimeline({
   onShare?: (kind: 'shed' | 'weight', id: string) => void;
   /** Co-keepers: rows the viewer can't change read as plain history. Defaults to all. */
   canChange?: (entry: { logged_by_user_id?: string | null }) => boolean;
+  /** With `pending`: this animal's entries waiting to send (offline outbox)
+   *  are listed first as "Fed · waiting to send" / "Refused · waiting to send". */
+  animalId?: string;
+  pending?: OutboxEntry[];
 }) {
   const { colors } = useTheme();
   const [filter, setFilter] = useState<TimelineKind | null>(null);
@@ -230,8 +242,29 @@ export function AnimalTimeline({
       return new Date(b.at).getTime() - new Date(a.at).getTime();
     });
 
-    return out;
-  }, [feedings, weights, sheds, canChange]);
+    // Entries saved on this phone and not sent yet go first, newest first:
+    // they are the ones the keeper is waiting on. Never editable (they have
+    // no server row yet); the server's copy replaces them once sent.
+    const waiting: TimelineEntry[] = animalId
+      ? pendingFeedingsFor(animalId, pending).map((e) => {
+          const at = entryTime(e);
+          return {
+            id: `pending:${e.id}`,
+            kind: 'feeding' as const,
+            at,
+            day: localDay(at),
+            hasTime: hasTimeComponent(at),
+            title: pendingFeedingLabel(e),
+            canChange: false,
+            trailing: WAITING_TO_SEND,
+            trailingTone: 'muted' as const,
+            pending: true,
+          };
+        })
+      : [];
+
+    return [...waiting, ...out];
+  }, [feedings, weights, sheds, canChange, animalId, pending]);
 
   const counts = useMemo(() => {
     const c: Record<TimelineKind, number> = { feeding: 0, weight: 0, shed: 0 };
@@ -298,8 +331,10 @@ export function AnimalTimeline({
           <TouchableOpacity
             key={`${e.kind}:${e.id}`}
             style={[styles.row, { backgroundColor: colors.surfaceRaised }]}
-            onPress={() => onOpen(e.kind, e.id)}
-            disabled={!e.canChange}
+            onPress={() => {
+              if (!e.pending) onOpen(e.kind, e.id);
+            }}
+            disabled={!e.canChange || e.pending}
             activeOpacity={0.7}
             accessibilityRole={e.canChange ? 'button' : 'text'}
             accessibilityLabel={`${e.title}, ${relativeDay(e.at)}${
@@ -337,7 +372,7 @@ export function AnimalTimeline({
               </Text>
             )}
 
-            {onShare && (e.kind === 'shed' || e.kind === 'weight') && (
+            {onShare && !e.pending && (e.kind === 'shed' || e.kind === 'weight') && (
               <TouchableOpacity
                 onPress={() => onShare(e.kind as 'shed' | 'weight', e.id)}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}

@@ -15,6 +15,12 @@
  * isn't registered.
  */
 import { apiClient } from '../services/api';
+import {
+  queueBulkFeedings,
+  queueLog,
+  type BulkFeedingResult,
+  type QueueBulkResult,
+} from './offline/logs';
 
 // ---------------------------------------------------------------------------
 // Shared enum-ish types — backend stores these as Postgres enums; values
@@ -516,9 +522,18 @@ export interface AnimalLimits {
  * (food type/size) server-side, so the keeper doesn't re-enter anything. Ideal
  * for frequent feeders (a beardie fed daily). Details can be edited afterward.
  */
-export async function quickFeedAnimal(animalId: string): Promise<FeedingLog> {
-  const { data } = await apiClient.post<FeedingLog>(`/animals/${animalId}/quick-feed`);
-  return data;
+export async function quickFeedAnimal(
+  animalId: string,
+  opts?: { clientId?: string },
+): Promise<FeedingSaveResult> {
+  // Offline mode: the online body is exactly `{ client_id }` (old builds sent
+  // none). Only a QUEUED entry also carries `fed_at`, the moment of the tap,
+  // so a meal made offline isn't dated by when the phone gets back online.
+  const res = await queueLog('feeding', animalId, `/animals/${animalId}/quick-feed`, {}, {
+    ...opts,
+    queuedBody: { fed_at: new Date().toISOString() },
+  });
+  return res.queued ? { queued: true } : { queued: false, log: res.result as FeedingLog };
 }
 
 export async function getAnimalLimits(): Promise<AnimalLimits> {
@@ -643,15 +658,28 @@ export interface CreateFeedingPayload {
   notes?: string | null;
 }
 
+/**
+ * What a feeding save did (offline mode). `queued: false` = saved on the
+ * server, `log` is the row. `queued: true` = no connection, kept on this phone
+ * and sent later: the caller shows the "Saved on this phone" toast
+ * (notifyQueued) and the screens show "Fed · waiting to send" from the outbox.
+ * A NotSavedError (lib/offline/logs) means it wasn't saved anywhere.
+ */
+export type FeedingSaveResult = { queued: false; log: FeedingLog } | { queued: true };
+
 export async function createFeeding(
   animalId: string,
   payload: CreateFeedingPayload,
-): Promise<FeedingLog> {
-  const { data } = await apiClient.post<FeedingLog>(
+  opts?: { clientId?: string },
+): Promise<FeedingSaveResult> {
+  const res = await queueLog(
+    'feeding',
+    animalId,
     `/animals/${encodeURIComponent(animalId)}/feedings`,
     payload,
+    opts,
   );
-  return data;
+  return res.queued ? { queued: true } : { queued: false, log: res.result as FeedingLog };
 }
 
 export async function getFeeding(id: string): Promise<FeedingLog> {
@@ -798,30 +826,27 @@ export interface BulkFeedPayload {
   notes?: string | null;
 }
 
-export interface BulkFeedResult {
-  created_count: number;
-  created_ids: string[];
-  skipped: unknown[];
-  /** Ids whose feeding pause was cleared because the animal ate. Surfaced so
-   *  the keeper is TOLD — they set that pause deliberately, and undoing it
-   *  silently would be worse than leaving it. Empty on a refusal, since an
-   *  animal declining food while paused is confirming the pause. */
-  resumed_ids: string[];
-}
+/**
+ * `resumed_ids` = ids whose feeding pause was cleared because the animal ate.
+ * Surfaced so the keeper is TOLD — they set that pause deliberately, and
+ * undoing it silently would be worse than leaving it. Empty on a refusal,
+ * since an animal declining food while paused is confirming the pause.
+ */
+export type BulkFeedResult = BulkFeedingResult;
 
 /**
- * Log one feeding for many animals at once. The backend applies the same
- * food_type / accepted / notes to every id in `animal_ids` and returns
- * how many rows it created.
+ * Log one feeding for many animals at once. Online: the backend applies the
+ * same food_type / accepted / notes to every id in `animal_ids` and returns
+ * how many rows it created (`{ queued: false, result }`), exactly as before
+ * plus `client_ids`. Offline: one waiting entry per animal on
+ * `/animals/{id}/feedings` (`{ queued: true, queuedIds, notSavedIds }`), so a
+ * refused animal fails alone when they are sent.
  */
 export async function bulkFeedAnimals(
   payload: BulkFeedPayload,
-): Promise<BulkFeedResult> {
-  const { data } = await apiClient.post<BulkFeedResult>(
-    '/animals/bulk-feedings',
-    payload,
-  );
-  return data;
+  opts?: { clientIds?: Record<string, string> },
+): Promise<QueueBulkResult> {
+  return queueBulkFeedings(payload, opts);
 }
 
 // ---------------------------------------------------------------------------

@@ -191,6 +191,91 @@ def test_quick_feed_no_body_or_empty_body_unchanged(client, db_session, owner):
     assert db_session.query(FeedingLog).filter(FeedingLog.animal_id == uuid.UUID(aid)).count() == 2
 
 
+# Fix round 1 (I1): a QUEUED quick-feed carries the tap time as `fed_at`.
+
+def _naive(dt):
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
+def _feed(client, owner, aid, hours_ago, food, accepted=True):
+    r = client.post(f"/api/v1/animals/{aid}/feedings",
+                    json={"fed_at": now_iso(hours=hours_ago), "food_type": food, "accepted": accepted},
+                    headers=hdr(owner))
+    assert r.status_code == 201, r.text
+
+
+def test_quick_feed_with_earlier_fed_at_stores_that_time(client, db_session, owner):
+    aid = mk_snake(client, owner)
+    tap = datetime.now(timezone.utc) - timedelta(days=2)
+    r = client.post(f"/api/v1/animals/{aid}/quick-feed",
+                    json={"client_id": str(uuid.uuid4()), "fed_at": tap.isoformat()}, headers=hdr(owner))
+    assert r.status_code == 201, r.text
+    row = db_session.query(FeedingLog).filter(FeedingLog.id == uuid.UUID(r.json()["id"])).one()
+    assert abs(_naive(row.fed_at) - _naive(tap)) < timedelta(seconds=2)
+    a = db_session.query(Animal).filter(Animal.id == uuid.UUID(aid)).one()
+    db_session.refresh(a)
+    assert abs(_naive(a.last_fed_at) - _naive(tap)) < timedelta(seconds=2)
+
+
+def test_quick_feed_fed_at_never_moves_last_fed_at_backwards(client, db_session, owner):
+    aid = mk_snake(client, owner)
+    _feed(client, owner, aid, hours_ago=1, food="mouse")
+    a = db_session.query(Animal).filter(Animal.id == uuid.UUID(aid)).one()
+    db_session.refresh(a)
+    before = _naive(a.last_fed_at)
+    tap = datetime.now(timezone.utc) - timedelta(days=3)
+    r = client.post(f"/api/v1/animals/{aid}/quick-feed", json={"fed_at": tap.isoformat()}, headers=hdr(owner))
+    assert r.status_code == 201, r.text
+    db_session.refresh(a)
+    assert _naive(a.last_fed_at) == before
+
+
+def test_quick_feed_future_fed_at_clamps_to_now(client, db_session, owner):
+    aid = mk_snake(client, owner)
+    r = client.post(f"/api/v1/animals/{aid}/quick-feed",
+                    json={"fed_at": (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()},
+                    headers=hdr(owner))
+    assert r.status_code == 201, r.text
+    row = db_session.query(FeedingLog).filter(FeedingLog.id == uuid.UUID(r.json()["id"])).one()
+    assert abs(_naive(row.fed_at) - datetime.utcnow()) < timedelta(seconds=30)
+
+
+def test_quick_feed_naive_fed_at_is_read_as_utc(client, db_session, owner):
+    aid = mk_snake(client, owner)
+    tap = (datetime.utcnow() - timedelta(days=1)).replace(microsecond=0)
+    r = client.post(f"/api/v1/animals/{aid}/quick-feed", json={"fed_at": tap.isoformat()}, headers=hdr(owner))
+    assert r.status_code == 201, r.text
+    row = db_session.query(FeedingLog).filter(FeedingLog.id == uuid.UUID(r.json()["id"])).one()
+    assert _naive(row.fed_at) == tap
+
+
+def test_quick_feed_fed_at_copies_food_from_meal_at_or_before_it(client, db_session, owner):
+    aid = mk_snake(client, owner)
+    _feed(client, owner, aid, hours_ago=96, food="mouse")   # 4 days ago
+    _feed(client, owner, aid, hours_ago=1, food="rat")      # newest
+    tap = datetime.now(timezone.utc) - timedelta(days=2)
+    r = client.post(f"/api/v1/animals/{aid}/quick-feed", json={"fed_at": tap.isoformat()}, headers=hdr(owner))
+    assert r.status_code == 201, r.text
+    assert r.json()["food_type"] == "mouse"
+    # nothing at or before it: fall back to the newest accepted meal
+    aid2 = mk_snake(client, owner, "C")
+    _feed(client, owner, aid2, hours_ago=1, food="rat")
+    r2 = client.post(f"/api/v1/animals/{aid2}/quick-feed", json={"fed_at": tap.isoformat()}, headers=hdr(owner))
+    assert r2.json()["food_type"] == "rat"
+
+
+def test_quick_feed_replay_with_fed_at_returns_first_row(client, db_session, owner):
+    aid = mk_snake(client, owner)
+    cid = uuid.uuid4()
+    url = f"/api/v1/animals/{aid}/quick-feed"
+    tap = datetime.now(timezone.utc) - timedelta(days=1)
+    r1 = client.post(url, json={"client_id": str(cid), "fed_at": tap.isoformat()}, headers=hdr(owner))
+    r2 = client.post(url, json={"client_id": str(cid), "fed_at": datetime.now(timezone.utc).isoformat()},
+                     headers=hdr(owner))
+    assert r1.status_code == 201 and r2.status_code == 200 and r2.json()["id"] == r1.json()["id"]
+    assert count(db_session, FeedingLog, cid) == 1
+
+
 # ── Feeding Day bulk ─────────────────────────────────────────────────────────
 
 def test_bulk_replay_per_animal(client, db_session, owner):

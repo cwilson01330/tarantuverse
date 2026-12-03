@@ -74,6 +74,12 @@ import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { isOfflineError } from '../../src/lib/offline/detect';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { NotSavedError, notifyQueued, queueLog } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 
 // Taxa that have no per-taxon list lib — fetched generically via /inverts/.
 // (scorpion/centipede/whip_spider keep their existing per-taxon fetches.)
@@ -200,6 +206,10 @@ function CollectionScreen() {
   // copy. `offlineMiss` = the collection failed offline with no copy, and
   // `hasList` = a collection has been shown at least once on this visit.
   const offline = useScreenOffline();
+  // Offline outbox: feedings waiting to send show on their cards; a send
+  // refetches so the server's due dates come back (spec 2026-12-01 section 4).
+  const { pending: pendingLogs } = usePendingLogs();
+  const feedAttempts = useAttemptIds();
   const [offlineMiss, setOfflineMiss] = useState(false);
   const [hasList, setHasList] = useState(false);
   const [viewMode, setViewMode] = useState<'card' | 'list'>('card');
@@ -285,6 +295,9 @@ function CollectionScreen() {
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []),
   );
+  // Waiting entries were sent: reload so the server's due dates replace the
+  // "waiting to send" tags.
+  useRefetchOnOutboxSent(() => loadCollection());
 
   /** Every list on the screen. Each fetcher returns what it read, so the
    *  offline bar can tell which of them came from the phone's copy. */
@@ -807,10 +820,20 @@ function CollectionScreen() {
         target.taxon === 'tarantula'
           ? `/tarantulas/${target.id}/feedings`
           : `/inverts/${target.id}/feedings`;
-      await apiClient.post(path, {
-        fed_at: new Date().toISOString(),
-        accepted,
-      });
+      const key = `${target.id}|${accepted ? 'fed' : 'refused'}`;
+      const res = await queueLog(
+        'feeding',
+        target.id,
+        path,
+        { fed_at: new Date().toISOString(), accepted },
+        { clientId: feedAttempts.idFor(key) },
+      ).finally(() => feedAttempts.settle(key));
+      if (res.queued) {
+        // Saved on this phone: the card shows "waiting to send" until it goes.
+        setActionTarget(null);
+        notifyQueued(res, showReminderToast);
+        return;
+      }
       await refreshFeedingStatus(target.id);
       setActionTarget(null);
       if (Platform.OS === 'android') {
@@ -824,7 +847,9 @@ function CollectionScreen() {
     } catch (error) {
       Alert.alert(
         accepted ? 'Could not log feeding' : 'Could not log refusal',
-        `Something went wrong logging for ${target.name}. Please try again.`,
+        error instanceof NotSavedError
+          ? error.message
+          : `Something went wrong logging for ${target.name}. Please try again.`,
       );
     } finally {
       setActionBusy(false);
@@ -868,10 +893,18 @@ function CollectionScreen() {
     try {
       const path =
         taxon === 'tarantula' ? `/tarantulas/${id}/feedings` : `/inverts/${id}/feedings`;
-      await apiClient.post(path, {
-        fed_at: new Date().toISOString(),
-        accepted,
-      });
+      const key = `${id}|${accepted ? 'fed' : 'refused'}`;
+      const res = await queueLog(
+        'feeding',
+        id,
+        path,
+        { fed_at: new Date().toISOString(), accepted },
+        { clientId: feedAttempts.idFor(key) },
+      ).finally(() => feedAttempts.settle(key));
+      if (res.queued) {
+        notifyQueued(res, showReminderToast);
+        return;
+      }
       await refreshFeedingStatus(id);
       if (Platform.OS === 'android') {
         ToastAndroid.show(
@@ -884,7 +917,9 @@ function CollectionScreen() {
     } catch (error) {
       Alert.alert(
         accepted ? 'Could not log feeding' : 'Could not log refusal',
-        `Something went wrong logging for ${displayName}. Please try again.`,
+        error instanceof NotSavedError
+          ? error.message
+          : `Something went wrong logging for ${displayName}. Please try again.`,
       );
     } finally {
       setQuickFeedingIds((prev) => {
@@ -944,6 +979,7 @@ function CollectionScreen() {
           intervalDays: status?.interval_days,
           needsFirstFeeding: status?.needs_first_feeding,
         }}
+        pendingFeeding={pendingFeedingTag(item.id, pendingLogs)}
         premolt={showsPremolt(item.id)}
         stageChip={stageChip('tarantula', status?.current_instar)}
         matureBadge={matureBadge(status?.matured_at ?? null, new Date())}
@@ -996,6 +1032,7 @@ function CollectionScreen() {
               }
             : undefined
         }
+        pendingFeeding={pendingFeedingTag(item.id, pendingLogs)}
         premolt={showsPremolt(item.id)}
         stageChip={stageChip(taxon, feedingStatuses.get(item.id)?.current_instar)}
         matureBadge={matureBadge(feedingStatuses.get(item.id)?.matured_at ?? null, new Date())}
@@ -1046,6 +1083,8 @@ function CollectionScreen() {
     const noMealText = feedingStatus ? feedingStatusText(feedingStatus) : null;
     // Tinted pill (like Feeding Day): red tint when overdue, neutral otherwise; text from theme colours for AA contrast in both themes.
     const noMealOverdue = !!feedingStatus?.is_overdue && !feedingStatus?.needs_first_feeding;
+    // A feeding waiting to send: tagged, and an accepted one hides the badge.
+    const pendingTag = pendingFeedingTag(item.id, pendingLogs);
 
     const displayName = item.name || item.common_name || 'Unknown';
     const sexLabel = item.sex === 'female' ? 'female' : item.sex === 'male' ? 'male' : 'unknown sex';
@@ -1084,6 +1123,9 @@ function CollectionScreen() {
               indicator so they all land on the same horizontal line. */}
           <Text style={styles.listName} numberOfLines={1}>{displayName}</Text>
           <Text style={styles.listScientificName} numberOfLines={1}>{item.scientific_name}</Text>
+          {!!pendingTag && (
+            <Text style={styles.listPendingTag} numberOfLines={1}>{pendingTag.label}</Text>
+          )}
         </View>
         <View style={styles.listBadges}>
           {/* Sex chip — always rendered so the right edge of every row
@@ -1121,7 +1163,7 @@ function CollectionScreen() {
               }
             />
           </View>
-          {days !== undefined && days !== null && (
+          {!pendingTag?.fed && days !== undefined && days !== null && (
             <View
               style={[styles.listBadge, { backgroundColor: feedingColor }]}
               accessibilityLabel={days === 0 ? 'Fed today' : `Last fed ${days} days ago`}
@@ -1129,7 +1171,7 @@ function CollectionScreen() {
               <Text style={styles.listBadgeText}>{days === 0 ? 'Today' : `${days}d`}</Text>
             </View>
           )}
-          {(days === undefined || days === null) && !!noMealText && (
+          {!pendingTag?.fed && (days === undefined || days === null) && !!noMealText && (
             <View
               style={[styles.listBadge, styles.listBadgeShrink, { backgroundColor: `${noMealOverdue ? colors.error : colors.textTertiary}22` }]}
               accessibilityLabel={noMealText}
@@ -1188,6 +1230,7 @@ function CollectionScreen() {
     const noMealText = feedingStatus ? feedingStatusText(feedingStatus) : null;
     // Tinted pill (like Feeding Day): red tint when overdue, neutral otherwise; text from theme colours for AA contrast in both themes.
     const noMealOverdue = !!feedingStatus?.is_overdue && !feedingStatus?.needs_first_feeding;
+    const pendingTag = pendingFeedingTag(item.id, pendingLogs);
     return (
       <TouchableOpacity
         style={styles.listItem}
@@ -1220,6 +1263,9 @@ function CollectionScreen() {
             <Text style={styles.listScientificName} numberOfLines={1}>
               {item.scientific_name}
             </Text>
+          )}
+          {!!pendingTag && (
+            <Text style={styles.listPendingTag} numberOfLines={1}>{pendingTag.label}</Text>
           )}
         </View>
         <View style={styles.listBadges}>
@@ -1269,7 +1315,7 @@ function CollectionScreen() {
             >
               <Text style={styles.listBadgeText}>⏸</Text>
             </View>
-          ) : feedingDays !== undefined && feedingDays !== null ? (
+          ) : pendingTag?.fed ? null : feedingDays !== undefined && feedingDays !== null ? (
             <View
               style={[styles.listBadge, { backgroundColor: feedingColor }]}
               accessibilityLabel={
@@ -1637,6 +1683,11 @@ function CollectionScreen() {
       fontSize: 13,
       fontStyle: 'italic',
       color: colors.textTertiary,
+      marginTop: 2,
+    },
+    listPendingTag: {
+      ...TYPE.noteStrong,
+      color: colors.textSecondary,
       marginTop: 2,
     },
     listBadges: {

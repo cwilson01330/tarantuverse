@@ -21,6 +21,12 @@ import { INVERT_TAXA, isInvertTaxon } from '../../src/lib/inverts';
 import {
   MEMBER_APP, ROLE_HELP, ROLE_LABEL, can, coKeeperErrorMessage, loadSharedWithMe, type SharedCollection,
 } from '../../src/lib/co-keepers';
+import { NotSavedError, notifyQueued, queueLog } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 
 interface Due {
   id: string;
@@ -50,6 +56,10 @@ function SharedCollectionScreen() {
   const [busy, setBusy] = useState<string | null>(null);
   const [done, setDone] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
+  // Offline outbox: co-keepers' feedings queue like the owner's (the server
+  // checks the role when they arrive; a refusal lands in "couldn't be saved").
+  const { pending: pendingLogs } = usePendingLogs();
+  const feedAttempts = useAttemptIds();
 
   const load = useCallback(async () => {
     if (!ownerId) return;
@@ -70,15 +80,27 @@ function SharedCollectionScreen() {
   }, [ownerId, user?.id]);
 
   useFocusEffect(useCallback(() => { void load(); }, [load]));
+  useRefetchOnOutboxSent(() => load());
 
   const log = async (id: string, accepted: boolean) => {
+    if (busy) return;
     setBusy(id);
+    const key = `${id}|${accepted ? 'fed' : 'refused'}`;
     try {
-      await apiClient.post(`/inverts/${id}/feedings`, { fed_at: new Date().toISOString(), accepted });
-      setDone((prev) => ({ ...prev, [id]: accepted ? 'Fed' : 'Refused' }));
+      const res = await queueLog(
+        'feeding',
+        id,
+        `/inverts/${id}/feedings`,
+        { fed_at: new Date().toISOString(), accepted },
+        { clientId: feedAttempts.idFor(key) },
+      );
+      // Queued: the row shows "Fed · waiting to send" from the outbox instead.
+      if (res.queued) notifyQueued(res, showReminderToast);
+      else setDone((prev) => ({ ...prev, [id]: accepted ? 'Fed' : 'Refused' }));
     } catch (e) {
-      Alert.alert("That didn't save", coKeeperErrorMessage(e));
+      Alert.alert("That didn't save", e instanceof NotSavedError ? e.message : coKeeperErrorMessage(e));
     } finally {
+      feedAttempts.settle(key);
       setBusy(null);
     }
   };
@@ -135,6 +157,10 @@ function SharedCollectionScreen() {
                 </TouchableOpacity>
                 {done[d.id] ? (
                   <Text style={[TYPE.bodyStrong, { color: colors.success }]}>✓ {done[d.id]}</Text>
+                ) : pendingFeedingTag(d.id, pendingLogs) ? (
+                  <Text style={[TYPE.bodyStrong, { color: colors.textSecondary }]}>
+                    {pendingFeedingTag(d.id, pendingLogs)!.label}
+                  </Text>
                 ) : canLog ? (
                   <View style={styles.row}>
                     <View style={styles.flexBtn}>

@@ -25,7 +25,9 @@
  *   GET /animals/feeding-status    → hero count, taxa breakdown, rows
  *   GET /animals/limits            → cap subtitle + upgrade row
  *   GET /hv-feeder-stocks/         → feeder stat (summed client-side)
- *   POST /animals/{id}/quick-feed  → the row check button
+ *   POST /animals/{id}/quick-feed  → the row check button (through the
+ *                                    offline outbox: kept on the phone and
+ *                                    tagged "Fed · waiting to send" offline)
  *
  * Deliberately NOT built (from the handoff's Screen 3 tool list): Weigh-in,
  * Log shed and QR upload were specced as grid tiles, but all three need an
@@ -42,6 +44,7 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   RefreshControl,
   ScrollView,
@@ -59,6 +62,13 @@ import { WhatsNewCard } from '../../src/components/WhatsNewCard';
 import { FirstFeedingCard } from '../../src/components/FirstFeedingCard';
 import { NotificationAskSheet, useNotificationAsk } from '../../src/components/NotificationAskSheet';
 import { OfflineBar } from '../../src/components/OfflineBar';
+import { OutboxNotice } from '../../src/components/OutboxNotice';
+import { showReminderToast } from '../../src/components/ReminderToast';
+import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { isFedWhilePending, pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 import { isOfflineError } from '../../src/lib/offline/detect';
 import { markCached, useScreenOffline } from '../../src/lib/offline/state';
@@ -158,6 +168,10 @@ function DashboardScreen() {
   // Ids currently being marked fed — disables the row's check button and
   // shows a spinner, so a double tap can't post two feedings.
   const [feeding, setFeeding] = useState<Set<string>>(new Set());
+  // Offline outbox: waiting feedings tag their rows, refused ones show in
+  // OutboxNotice. One client_id per row button (double-tap protection).
+  const { pending: pendingLogs } = usePendingLogs();
+  const feedAttempts = useAttemptIds();
   // One-time "want a reminder on days something is due?" ask (see
   // NotificationAskSheet). The hook decides whether it was asked already.
   const ask = useNotificationAsk();
@@ -254,6 +268,9 @@ function DashboardScreen() {
     }, [fetchDashboard]),
   );
 
+  // Waiting entries were sent: the server recalculates who is due.
+  useRefetchOnOutboxSent(() => fetchDashboard());
+
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -280,8 +297,22 @@ function DashboardScreen() {
 
   // Day one: never-fed animals that aren't due yet get the "First meal not
   // logged" card (server flag needs_first_feeding, at most three).
+  // An animal whose first meal is waiting to send has been fed: no nudge.
   const firstFeedingItems = useMemo(
-    () => firstFeedingRows(feedingStatus).map((a) => ({ id: a.id, name: feedingName(a) })),
+    () =>
+      firstFeedingRows(feedingStatus.filter((a) => !isFedWhilePending(a.id, pendingLogs))).map((a) => ({
+        id: a.id,
+        name: feedingName(a),
+      })),
+    [feedingStatus, pendingLogs],
+  );
+
+  // Names for the "couldn't be saved" notice (entries only carry the animal id).
+  const nameForAnimal = useCallback(
+    (animalId: string): string | null => {
+      const row = feedingStatus.find((a) => a.id === animalId);
+      return row ? feedingName(row) : null;
+    },
     [feedingStatus],
   );
 
@@ -297,20 +328,32 @@ function DashboardScreen() {
 
       setFeeding((prev) => new Set(prev).add(animal.id));
       const snapshot = feedingStatus;
+      const key = `${animal.id}|fed`;
 
       // Drop it from the local list right away.
       setFeedingStatus((prev) => prev.filter((a) => a.id !== animal.id));
 
       try {
-        await quickFeedAnimal(animal.id);
-        // Settle against the server so interval_days / is_overdue reflect
-        // the feeding we just logged.
-        await fetchDashboard();
-      } catch {
-        // Put it back. No alert — the row reappearing IS the error signal,
-        // and a modal over a one-tap action is disproportionate.
+        const res = await quickFeedAnimal(animal.id, { clientId: feedAttempts.idFor(key) });
+        if (res.queued) {
+          // Saved on this phone: the row stays, tagged "Fed · waiting to send"
+          // (a refetch now would only read the phone's copy).
+          setFeedingStatus(snapshot);
+          notifyQueued(res, showReminderToast);
+        } else {
+          // Settle against the server so interval_days / is_overdue reflect
+          // the feeding we just logged.
+          await fetchDashboard();
+        }
+      } catch (e) {
+        // Put it back. No alert for a server error — the row reappearing IS
+        // the error signal, and a modal over a one-tap action is
+        // disproportionate. The one exception: offline and the phone couldn't
+        // keep it, which the keeper must be told.
         setFeedingStatus(snapshot);
+        if (e instanceof NotSavedError) Alert.alert('Could not log feeding', e.message);
       } finally {
+        feedAttempts.settle(key);
         setFeeding((prev) => {
           const next = new Set(prev);
           next.delete(animal.id);
@@ -318,7 +361,7 @@ function DashboardScreen() {
         });
       }
     },
-    [feeding, feedingStatus, fetchDashboard],
+    [feeding, feedingStatus, fetchDashboard, feedAttempts],
   );
 
   const count = animalCount ?? 0;
@@ -428,6 +471,9 @@ function DashboardScreen() {
         {/* ---------- What's new (renders nothing unless there is something unseen) ---------- */}
         <WhatsNewCard />
 
+        {/* ---------- Offline entries the server refused when sent later ---------- */}
+        <OutboxNotice nameFor={nameForAnimal} />
+
         {/* ---------- First meal not logged (hidden for 14 days by its X) ---------- */}
         <FirstFeedingCard items={firstFeedingItems} onLogged={() => void fetchDashboard()} />
 
@@ -499,6 +545,10 @@ function DashboardScreen() {
                 const days = a.days_since_last_feeding;
                 const busy = feeding.has(a.id);
                 const label = feedingName(a);
+                // A feeding waiting to send: an accepted one replaces the
+                // overdue text and the check (no phone-side due date), a
+                // refusal is added under it.
+                const pendingTag = pendingFeedingTag(a.id, pendingLogs);
                 return (
                   <TouchableOpacity
                     key={a.id}
@@ -507,9 +557,11 @@ function DashboardScreen() {
                     activeOpacity={0.7}
                     accessibilityRole="button"
                     accessibilityLabel={`${label}, ${
-                      days == null
-                        ? feedingStatusText(a) ?? 'not yet fed'
-                        : `${days} days since last feeding`
+                      pendingTag?.fed
+                        ? pendingTag.label
+                        : days == null
+                          ? feedingStatusText(a) ?? 'not yet fed'
+                          : `${days} days since last feeding`
                     }. Opens detail.`}
                   >
                     {a.photo_url ? (
@@ -533,21 +585,29 @@ function DashboardScreen() {
                       {/* days can be null for an animal that has never been
                           fed. Concatenating it produced the "nulld ago" bug
                           on the TV collection card — guard it here too. */}
-                      <Text
-                        style={[
-                          styles.heroRowMeta,
-                          {
-                            color:
-                              days == null
-                                ? (a.is_overdue ? colors.warning : colors.textTertiary)
-                                : overdueColor(days, colors),
-                          },
-                        ]}
-                      >
-                        {days == null ? feedingStatusText(a) ?? 'Not yet fed' : `${days}d overdue`}
-                      </Text>
+                      {!pendingTag?.fed && (
+                        <Text
+                          style={[
+                            styles.heroRowMeta,
+                            {
+                              color:
+                                days == null
+                                  ? (a.is_overdue ? colors.warning : colors.textTertiary)
+                                  : overdueColor(days, colors),
+                            },
+                          ]}
+                        >
+                          {days == null ? feedingStatusText(a) ?? 'Not yet fed' : `${days}d overdue`}
+                        </Text>
+                      )}
+                      {pendingTag && (
+                        <Text style={[styles.heroRowMeta, { color: colors.textSecondary }]} numberOfLines={1}>
+                          {pendingTag.label}
+                        </Text>
+                      )}
                     </View>
 
+                    {!pendingTag?.fed && (
                     <TouchableOpacity
                       style={[styles.heroCheck, busy && { opacity: 0.5 }]}
                       onPress={() => handleMarkFed(a)}
@@ -567,6 +627,7 @@ function DashboardScreen() {
                         />
                       )}
                     </TouchableOpacity>
+                    )}
                   </TouchableOpacity>
                 );
               })}

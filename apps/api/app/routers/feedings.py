@@ -297,23 +297,40 @@ async def quick_feed_animal(
         return replay
     refuse_if_closed(animal)  # no new logs on a died / transferred animal
 
-    # Remember the last meal (most recent feeding of any outcome).
-    last = (
-        db.query(FeedingLog)
-        .filter(FeedingLog.animal_id == animal_id)
-        .order_by(FeedingLog.fed_at.desc())
-        .first()
-    )
+    now = datetime.now(timezone.utc)
+    fed_at = now
+    if payload is not None and payload.fed_at is not None:
+        # A queued tap: naive = UTC (like every other fed_at here); never future.
+        tap = payload.fed_at
+        if tap.tzinfo is None:
+            tap = tap.replace(tzinfo=timezone.utc)
+        fed_at = min(tap.astimezone(timezone.utc), now)
 
-    now = datetime.utcnow()
+    def _meal_query():
+        return db.query(FeedingLog).filter(FeedingLog.animal_id == animal_id)
+
+    # Remember the last meal (most recent feeding of any outcome).
+    last = _meal_query().order_by(FeedingLog.fed_at.desc()).first()
+    if fed_at != now:
+        # Dated in the past: copy food from the newest ACCEPTED meal at or
+        # before that moment, else the newest accepted meal, else as before.
+        food_from = (
+            _meal_query().filter(FeedingLog.accepted.is_(True), FeedingLog.fed_at <= fed_at)
+            .order_by(FeedingLog.fed_at.desc()).first()
+            or _meal_query().filter(FeedingLog.accepted.is_(True))
+            .order_by(FeedingLog.fed_at.desc()).first()
+            or last
+        )
+    else:
+        food_from = last
 
     def _insert():
         new_feeding = FeedingLog(
             animal_id=animal_id,
-            fed_at=now,
+            fed_at=fed_at,
             accepted=True,
-            food_type=last.food_type if last else None,
-            food_size=last.food_size if last else None,
+            food_type=food_from.food_type if food_from else None,
+            food_size=food_from.food_size if food_from else None,
             logged_by_user_id=access.logged_by_user_id,
             client_id=client_id,
         )
@@ -321,13 +338,14 @@ async def quick_feed_animal(
         resume_if_accepted(animal, True)
         db.add(new_feeding)
 
-        # last_fed_at may come back tz-aware from the DB while `now` is naive —
-        # normalize before comparing to avoid a naive/aware TypeError.
+        # Forward-only: a meal dated before the newest one never moves
+        # last_fed_at back. Compare as aware UTC (the column may come back in
+        # the session's zone, or naive).
         prev_fed = animal.last_fed_at
-        if prev_fed is not None and prev_fed.tzinfo is not None:
-            prev_fed = prev_fed.replace(tzinfo=None)
-        if prev_fed is None or now > prev_fed:
-            animal.last_fed_at = now
+        if prev_fed is not None and prev_fed.tzinfo is None:
+            prev_fed = prev_fed.replace(tzinfo=timezone.utc)
+        if prev_fed is None or fed_at > prev_fed:
+            animal.last_fed_at = fed_at
         if client_id is not None:
             db.flush()  # the unique client_id index decides here, inside the savepoint
         return new_feeding

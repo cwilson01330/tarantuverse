@@ -44,6 +44,13 @@ import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { isOfflineError } from '../../src/lib/offline/detect';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { OutboxNotice } from '../../src/components/OutboxNotice';
+import { NotSavedError, notifyQueued, queueLog } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { isFedWhilePending, pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 
 /** "Good morning" / "Good afternoon" / "Good evening" from the device clock. */
 function timeGreeting(): string {
@@ -245,6 +252,9 @@ function DashboardHubScreen() {
   // Offline mode: the bar shows while any data on Home came from the phone's
   // copy; `offlineMiss` = the collection list failed offline with no copy.
   const offline = useScreenOffline();
+  // Offline outbox: waiting feedings on the lists, refused ones in OutboxNotice.
+  const { pending: pendingLogs } = usePendingLogs();
+  const feedAttempts = useAttemptIds();
   const [offlineMiss, setOfflineMiss] = useState(false);
 
   // Cross-taxon collection total — falls back to tarantulas.length if the
@@ -286,6 +296,9 @@ function DashboardHubScreen() {
       refreshWhoNeedsMe();
     }, []),
   );
+
+  // Waiting entries were sent: the server recalculates who needs feeding.
+  useRefetchOnOutboxSent(() => refreshWhoNeedsMe());
 
   // Re-check tour state when screen regains focus (e.g. after "Replay Tutorial")
   useFocusEffect(
@@ -518,7 +531,17 @@ function DashboardHubScreen() {
   // Animals with no logged feeding that the server says are ready for a first
   // meal, in API order. The nudge card shows the top three.
   const needsFirstFeeding = feedingStatusItems.filter((i) => i.needs_first_feeding);
-  const firstFeedingItems = needsFirstFeeding.slice(0, 3).map((i) => ({
+  // Names for the "couldn't be saved" notice (entries only carry the animal id).
+  const nameForAnimal = (id: string): string | null => {
+    const row = feedingStatusItems.find((i) => i.id === id);
+    return row ? row.name || row.common_name || row.scientific_name || null : null;
+  };
+
+  // An animal whose first meal is waiting to send has been fed: no nudge.
+  const firstFeedingItems = needsFirstFeeding
+    .filter((i) => !isFedWhilePending(i.id, pendingLogs))
+    .slice(0, 3)
+    .map((i) => ({
     id: i.id,
     name: i.name || i.common_name || i.scientific_name || 'Unnamed',
   }));
@@ -587,19 +610,31 @@ function DashboardHubScreen() {
     // Optimistic: drop the row immediately so the count and list agree.
     const previous = feedingStatusItems;
     setFeedingStatusItems((rows) => rows.filter((r) => r.id !== item.id));
+    const key = `${item.id}|fed`;
     try {
       const base = item.taxon === 'tarantula' ? 'tarantulas' : 'inverts';
-      await apiClient.post(`/${base}/${item.id}/feedings`, {
-        fed_at: new Date().toISOString(),
-        accepted: true,
-      });
-    } catch {
+      const res = await queueLog(
+        'feeding',
+        item.id,
+        `/${base}/${item.id}/feedings`,
+        { fed_at: new Date().toISOString(), accepted: true },
+        { clientId: feedAttempts.idFor(key) },
+      );
+      if (res.queued) {
+        // Saved on this phone: keep the row, now tagged "Fed · waiting to send".
+        setFeedingStatusItems(previous);
+        notifyQueued(res, showReminderToast);
+      }
+    } catch (error) {
       setFeedingStatusItems(previous); // roll back
       Alert.alert(
         'Could not log feeding',
-        'Something went wrong logging that feeding. Please try again.',
+        error instanceof NotSavedError
+          ? error.message
+          : 'Something went wrong logging that feeding. Please try again.',
       );
     } finally {
+      feedAttempts.settle(key);
       setHeroFedBusy(null);
     }
   };
@@ -1203,6 +1238,8 @@ function DashboardHubScreen() {
             three rows with one-tap mark-fed; then "See all". */}
         {/* Day-one nudge: animals with no logged feeding. Above the hero,
             hidden for 14 days by its X. */}
+        {/* Offline entries the server refused when sent later. */}
+        <OutboxNotice nameFor={nameForAnimal} />
         <FirstFeedingCard items={firstFeedingItems} onLogged={fetchAllFeedingStatuses} />
 
         <CopilotStep
@@ -1271,6 +1308,9 @@ function DashboardHubScreen() {
                 const label = item.common_name || item.name || item.scientific_name || 'Unnamed';
                 const href = detailHref(item);
                 const busy = heroFedBusy === item.id;
+                // A feeding waiting to send: an accepted one replaces the
+                // overdue text (no phone-side due date), a refusal is added.
+                const pendingTag = pendingFeedingTag(item.id, pendingLogs);
                 return (
                   <TouchableOpacity
                     key={item.id}
@@ -1296,12 +1336,18 @@ function DashboardHubScreen() {
                     )}
                     <View style={styles.alertInfo}>
                       <Text style={styles.alertName}>{label}</Text>
-                      <Text style={[styles.alertDays, { color: noMealText ? colors.error : getFeedingDaysColor(days) }]}>
-                        {noMealText ?? `${days} days since last feeding`}
-                      </Text>
+                      {!pendingTag?.fed && (
+                        <Text style={[styles.alertDays, { color: noMealText ? colors.error : getFeedingDaysColor(days) }]}>
+                          {noMealText ?? `${days} days since last feeding`}
+                        </Text>
+                      )}
+                      {!!pendingTag && (
+                        <Text style={[styles.alertDays, { color: colors.textSecondary }]}>{pendingTag.label}</Text>
+                      )}
                     </View>
                     {/* One-tap mark-fed. stopPropagation via a separate
                         Touchable so the row tap still opens the detail. */}
+                    {!pendingTag?.fed && (
                     <TouchableOpacity
                       onPress={() => markFedFromHero(item)}
                       disabled={busy}
@@ -1317,6 +1363,7 @@ function DashboardHubScreen() {
                         <MaterialCommunityIcons name="check" size={18} color={colors.accent} />
                       )}
                     </TouchableOpacity>
+                    )}
                   </TouchableOpacity>
                 );
               })}

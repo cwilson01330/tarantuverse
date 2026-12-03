@@ -65,6 +65,11 @@ export interface AnimalCardProps {
   matureBadge?: string | null;
   /** Renders the premolt pill. Only pass true when a prediction is active. */
   premolt?: boolean;
+  /** A feeding logged offline that is waiting to send (offline outbox):
+   *  `label` is "Fed · waiting to send" / "Refused · waiting to send". `fed`
+   *  hides the due / overdue status line - the phone never works out due
+   *  dates, it only stops calling a just-fed animal overdue. */
+  pendingFeeding?: { label: string; fed: boolean } | null;
   /** Marks this as something other than a single animal — currently "Colony".
    *
    *  When set, the sex chip is suppressed (a colony has no one sex) and this
@@ -107,13 +112,16 @@ export interface AnimalCardProps {
 
 /** Status line content + colour. Words, because "17d overdue" tells you what
  *  to do and "⚠️ 17d ago" makes you work it out. */
-function feedingLine(f: AnimalCardFeeding | undefined, colors: any) {
+function feedingLine(f: AnimalCardFeeding | undefined, colors: any, mealWaiting = false) {
   if (!f) return null;
   if (f.isPaused) return { text: 'Feeding paused', color: colors.textTertiary };
   // The keeper's own pause wins above; this one is the automatic post-molt wait,
   // shown quiet like a pause — never the red overdue treatment.
   const afterMolt = pauseLabel(f.postMoltPauseUntil ?? null);
   if (afterMolt) return { text: afterMolt, color: colors.textTertiary };
+  // A meal waiting to send hides only the due / overdue / days-since text
+  // (the pause labels above stay): the server hasn't seen the meal yet.
+  if (mealWaiting) return null;
   // No logged feeding at all: "First meal not logged" / "Due · no meal logged yet".
   // Anything else falls through to the sentences below.
   const noMeal = feedingStatusText({
@@ -159,6 +167,7 @@ export function AnimalCard({
   taxon,
   feeding,
   premolt,
+  pendingFeeding,
   stageChip,
   matureBadge,
   kindLabel,
@@ -175,7 +184,7 @@ export function AnimalCard({
   // catalog images hotlink hosts that reject non-browser clients.
   const [imgFailed, setImgFailed] = useState(false);
   const styles = makeStyles(colors);
-  const status = feedingLine(feeding, colors);
+  const status = feedingLine(feeding, colors, !!pendingFeeding?.fed);
   const showPhoto = !!photoUrl && !imgFailed;
 
   const sexKnown = sex === 'male' || sex === 'female';
@@ -193,6 +202,7 @@ export function AnimalCard({
         scientificName ?? undefined,
         a11ySex,
         status?.text,
+        pendingFeeding?.label,
         stageChip,
         matureBadge,
       ]
@@ -287,7 +297,7 @@ export function AnimalCard({
           </Text>
         )}
 
-        {(!!status || !!stageChip || !!matureBadge) && (
+        {(!!status || !!pendingFeeding || !!stageChip || !!matureBadge) && (
           <View style={styles.statusRow}>
             {!!status && (
               <>
@@ -301,6 +311,14 @@ export function AnimalCard({
                   numberOfLines={1}
                 >
                   {status.text}
+                </Text>
+              </>
+            )}
+            {!!pendingFeeding && (
+              <>
+                <MaterialCommunityIcons name="cloud-upload-outline" size={13} color={colors.textSecondary} />
+                <Text style={[styles.statusText, { color: colors.textSecondary }]} numberOfLines={1}>
+                  {pendingFeeding.label}
                 </Text>
               </>
             )}

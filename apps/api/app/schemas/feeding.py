@@ -123,8 +123,13 @@ class AnimalBulkFeedingRequest(BaseModel):
 
 class QuickFeedRequest(BaseModel):
     """Optional body of POST /animals/{id}/quick-feed. Old app builds send no
-    body at all; `{}` means the same."""
+    body at all; `{}` means the same.
+
+    `fed_at` is sent ONLY by a phone replaying a quick-feed that was queued
+    offline: it is the moment of the tap, so the meal isn't dated by when the
+    phone got back online. An online tap never sends it (server "now")."""
     client_id: Optional[uuid.UUID] = None
+    fed_at: Optional[datetime] = None
 
 
 class AnimalBulkFeedingSkip(BaseModel):

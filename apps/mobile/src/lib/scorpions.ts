@@ -442,6 +442,7 @@ export async function listScorpionFeedings(
   return data;
 }
 
+// Legacy helper with no caller: posts directly. Must go through queueLog (offline/logs.ts) if it ever gets a caller.
 export async function createScorpionFeeding(
   scorpionId: string,
   payload: ScorpionFeedingCreate,

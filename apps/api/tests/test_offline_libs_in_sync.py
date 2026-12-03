@@ -4,7 +4,7 @@ Herpetoverse mobile); everything below the marker line must be byte-identical.
 `routes.ts` is NOT listed: each app has its own allow-list of requests. The
 matching engine it calls lives in the shared `route-engine.ts`.
 
-To pin another shared file (Task 6 adds `outbox.ts`), append its file name to
+To pin another shared file (Task 6 added `outbox.ts`), append its file name to
 SHARED_FILES. Nothing else needs to change.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ HV_DIR = "apps/mobile-herpetoverse/src/lib/offline"
 MARKER = "// ---- shared below: keep identical in both copies ----"
 
 # One name per shared file, same name in both apps.
-SHARED_FILES = ["detect.ts", "cache.ts", "copy.ts", "route-engine.ts", "state.ts"]  # + "outbox.ts" in Task 6
+SHARED_FILES = ["detect.ts", "cache.ts", "copy.ts", "route-engine.ts", "state.ts", "outbox.ts"]
 
 # Something each shared half must contain, so an emptied file can't pass.
 EXPECTED_SYMBOLS = {
@@ -29,6 +29,7 @@ EXPECTED_SYMBOLS = {
     "copy.ts": ["formatCacheAge"],
     "route-engine.ts": ["matchRequest", "compileRules", "isAbsoluteUrl"],
     "state.ts": ["useScreenOffline", "markCached"],
+    "outbox.ts": ["createOutbox", "newClientId", "retryClass"],
 }
 
 

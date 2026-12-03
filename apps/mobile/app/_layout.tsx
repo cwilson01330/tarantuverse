@@ -22,6 +22,7 @@ import {
   cleanupQuickActions,
   setupQuickActions,
 } from '../src/services/quick-actions';
+import { flushForSignedInUser, startOutboxFlushTriggers } from '../src/lib/offline/flushTriggers';
 
 /**
  * Bridges auth state into PostHog. Initializes the SDK once, then
@@ -155,6 +156,27 @@ function ReminderBridge() {
   return null;
 }
 
+/**
+ * Offline outbox (spec 2026-12-01 section 4): sends entries logged without a
+ * connection on app open, on return to the foreground and after requests
+ * succeed again. A sign-in sends that account's held entries at once, backoff
+ * or not (connection mode). Signed out = nothing is sent.
+ */
+function OutboxBridge() {
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
+  useEffect(() => startOutboxFlushTriggers(), []);
+  // The first run is the start-up user (app open: respects backoff); every
+  // later change of user id is a sign-in (connection mode) or a sign-out.
+  const firstRun = useRef(true);
+  useEffect(() => {
+    const appOpen = firstRun.current;
+    firstRun.current = false;
+    void flushForSignedInUser(userId, { appOpen });
+  }, [userId]);
+  return null;
+}
+
 function RootLayoutContent() {
   const { user, isLoading } = useAuth();
   const { colors } = useTheme();
@@ -179,6 +201,7 @@ function RootLayoutContent() {
       <PostHogBridge />
       <QuickActionsBridge />
       <ReminderBridge />
+      <OutboxBridge />
       <UpdateBanner />
       <Stack screenOptions={{ headerShown: false }}>
         <Stack.Screen name="index" />

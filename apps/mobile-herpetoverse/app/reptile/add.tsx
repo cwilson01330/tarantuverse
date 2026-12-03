@@ -58,10 +58,10 @@ import {
   type Source,
   animalTitle,
   createAnimal,
-  createFeeding,
   getAnimalLimits,
   isAnimalTaxon,
 } from '../../src/lib/animals';
+import { apiClient } from '../../src/services/api';
 import { maybeRequestReview } from '../../src/lib/reviewPrompt';
 import {
   FIRST_FEEDING_COPY,
@@ -331,9 +331,15 @@ function AddReptileScreen() {
       // "When did it last eat?" — one accepted feeding at local noon of that
       // day. Non-fatal by design: the animal is saved either way, and failing
       // the whole add over a log would be a far worse trade.
+      // Posts directly, NOT through the offline outbox (createFeeding): it runs
+      // right after an online create, and the add form is out of offline scope
+      // (spec 2026-12-01 section 5), so the request stays exactly as before.
       if (lastFedAt) {
         try {
-          await createFeeding(created.id, { fed_at: lastFedAt, accepted: true });
+          await apiClient.post(`/animals/${encodeURIComponent(created.id)}/feedings`, {
+            fed_at: lastFedAt,
+            accepted: true,
+          });
         } catch {
           /* ignore */
         }

@@ -53,6 +53,12 @@ import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 import { isOfflineError } from '../../src/lib/offline/detect';
 import { markCached, useScreenOffline } from '../../src/lib/offline/state';
+import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 import {
   UNASSIGNED_KEY,
   groupByLocation,
@@ -178,6 +184,10 @@ function CollectionScreen() {
   const [actionBusyKey, setActionBusyKey] = useState<'fed' | 'cgd' | null>(
     null,
   );
+  // Offline outbox: waiting feedings tag their cards. One client_id per
+  // button (animal + action), so a double tap leaves one feeding.
+  const { pending: pendingLogs } = usePendingLogs();
+  const feedAttempts = useAttemptIds();
 
   // Header counter subtitle — "3 / 5 animals" for free keepers who are
   // approaching or at the cap. Hidden entirely for premium (limit === -1)
@@ -366,6 +376,9 @@ function CollectionScreen() {
     }, [fetchAll]),
   );
 
+  // Waiting entries were sent: reload so the cards read the server again.
+  useRefetchOnOutboxSent(() => fetchAll());
+
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -385,9 +398,16 @@ function CollectionScreen() {
     const target = actionTarget;
     setActionBusy(true);
     setActionBusyKey('fed');
+    const key = `${target.id}|fed`;
     try {
       // quickFeedAnimal remembers the animal's last meal server-side.
-      await quickFeedAnimal(target.id);
+      const res = await quickFeedAnimal(target.id, { clientId: feedAttempts.idFor(key) });
+      if (res.queued) {
+        // Kept on this phone: the card shows "Fed · waiting to send".
+        setActionTarget(null);
+        notifyQueued(res, showReminderToast);
+        return;
+      }
       await fetchAll();
       setActionTarget(null);
       if (Platform.OS === 'android') {
@@ -396,14 +416,17 @@ function CollectionScreen() {
           ToastAndroid.SHORT,
         );
       }
-    } catch {
+    } catch (e) {
       Alert.alert(
         'Could not log feeding',
-        `Something went wrong logging a feeding for ${reptileTitle(
-          target,
-        )}. Please try again.`,
+        e instanceof NotSavedError
+          ? e.message
+          : `Something went wrong logging a feeding for ${reptileTitle(
+              target,
+            )}. Please try again.`,
       );
     } finally {
+      feedAttempts.settle(key);
       setActionBusy(false);
       setActionBusyKey(null);
     }
@@ -415,18 +438,27 @@ function CollectionScreen() {
   const handleQuickFeed = async (row: ReptileRow) => {
     if (quickFedId) return;
     setQuickFedId(row.id);
+    const key = `${row.id}|fed`;
     try {
-      await quickFeedAnimal(row.id);
+      const res = await quickFeedAnimal(row.id, { clientId: feedAttempts.idFor(key) });
+      if (res.queued) {
+        // Kept on this phone: the card shows "Fed · waiting to send".
+        notifyQueued(res, showReminderToast);
+        return;
+      }
       await fetchAll();
       if (Platform.OS === 'android') {
         ToastAndroid.show(`Fed ${reptileTitle(row)}`, ToastAndroid.SHORT);
       }
-    } catch {
+    } catch (e) {
       Alert.alert(
         'Could not log feeding',
-        `Something went wrong logging a feeding for ${reptileTitle(row)}. Please try again.`,
+        e instanceof NotSavedError
+          ? e.message
+          : `Something went wrong logging a feeding for ${reptileTitle(row)}. Please try again.`,
       );
     } finally {
+      feedAttempts.settle(key);
       setQuickFedId(null);
     }
   };
@@ -441,12 +473,22 @@ function CollectionScreen() {
     const target = actionTarget;
     setActionBusy(true);
     setActionBusyKey('cgd');
+    const key = `${target.id}|cgd`;
     try {
-      await createFeeding(target.id, {
-        fed_at: new Date().toISOString(),
-        food_type: DEFAULT_CGD_FOOD_TYPE,
-        accepted: true,
-      });
+      const res = await createFeeding(
+        target.id,
+        {
+          fed_at: new Date().toISOString(),
+          food_type: DEFAULT_CGD_FOOD_TYPE,
+          accepted: true,
+        },
+        { clientId: feedAttempts.idFor(key) },
+      );
+      if (res.queued) {
+        setActionTarget(null);
+        notifyQueued(res, showReminderToast);
+        return;
+      }
       await fetchAll();
       setActionTarget(null);
       if (Platform.OS === 'android') {
@@ -455,14 +497,17 @@ function CollectionScreen() {
           ToastAndroid.SHORT,
         );
       }
-    } catch {
+    } catch (e) {
       Alert.alert(
         'Could not log refresh',
-        `Something went wrong logging a CGD refresh for ${reptileTitle(
+        e instanceof NotSavedError
+          ? e.message
+          : `Something went wrong logging a CGD refresh for ${reptileTitle(
           target,
         )}. Please try again.`,
       );
     } finally {
+      feedAttempts.settle(key);
       setActionBusy(false);
       setActionBusyKey(null);
     }
@@ -757,6 +802,7 @@ function CollectionScreen() {
               onLongPress={() => setActionTarget(item)}
               onFed={() => handleQuickFeed(item)}
               fedBusy={quickFedId === item.id}
+              pendingFeeding={pendingFeedingTag(item.id, pendingLogs)}
             />
           );
         }}
@@ -969,12 +1015,16 @@ function ReptileCard({
   onLongPress,
   onFed,
   fedBusy,
+  pendingFeeding = null,
 }: {
   row: ReptileRow;
   onPress: () => void;
   onLongPress: () => void;
   onFed: () => void;
   fedBusy: boolean;
+  /** A feeding waiting to send (offline outbox). An accepted one replaces the
+   *  fed-days status (no phone-side due date); a refusal is added under it. */
+  pendingFeeding?: { label: string; fed: boolean } | null;
 }) {
   const router = useRouter();
   const { colors, layout } = useTheme();
@@ -1025,7 +1075,11 @@ function ReptileCard({
       ]}
       accessibilityRole="button"
       accessibilityLabel={`${reptileTitle(row)}, ${row.taxon}, ${
-        days == null ? 'never fed' : statusText.toLowerCase()
+        pendingFeeding?.fed
+          ? pendingFeeding.label
+          : days == null
+            ? 'never fed'
+            : statusText.toLowerCase()
       }`}
       accessibilityHint="Opens the detail screen. Long press for quick actions."
     >
@@ -1083,21 +1137,32 @@ function ReptileCard({
 
         {/* Status line — dot + feeding delta, then the secondary facts. */}
         <View style={styles.statusRow}>
-          <View
-            style={[
-              styles.statusDot,
-              { backgroundColor: days == null ? colors.textTertiary : statusColor },
-            ]}
-          />
-          <Text
-            style={[
-              styles.statusText,
-              { color: days == null ? colors.textTertiary : statusColor },
-            ]}
-            numberOfLines={1}
-          >
-            {statusText}
-          </Text>
+          {pendingFeeding?.fed ? (
+            <>
+              <MaterialCommunityIcons name="cloud-upload-outline" size={14} color={colors.textSecondary} />
+              <Text style={[styles.statusText, { color: colors.textSecondary }]} numberOfLines={1}>
+                {` ${pendingFeeding.label}`}
+              </Text>
+            </>
+          ) : (
+            <>
+              <View
+                style={[
+                  styles.statusDot,
+                  { backgroundColor: days == null ? colors.textTertiary : statusColor },
+                ]}
+              />
+              <Text
+                style={[
+                  styles.statusText,
+                  { color: days == null ? colors.textTertiary : statusColor },
+                ]}
+                numberOfLines={1}
+              >
+                {statusText}
+              </Text>
+            </>
+          )}
           {secondary.length > 0 && (
             <Text
               style={[styles.statusSecondary, { color: colors.textTertiary }]}
@@ -1107,6 +1172,11 @@ function ReptileCard({
             </Text>
           )}
         </View>
+        {pendingFeeding && !pendingFeeding.fed ? (
+          <Text style={[styles.statusSecondary, { color: colors.textSecondary }]} numberOfLines={1}>
+            {pendingFeeding.label}
+          </Text>
+        ) : null}
 
         {/* Actions. These were long-press-only until now. */}
         <View style={styles.actionRow}>

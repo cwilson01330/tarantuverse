@@ -17,6 +17,11 @@ import { parseLocalDate, toISODateLocal } from '../../src/utils/date';
 import { SPACING, TYPE } from '../../src/theme/tokens';
 import { countsPrey } from '../../src/lib/taxon-modules';
 import { clampQuantity, PREY_QUANTITY_MAX, PREY_QUANTITY_MIN } from '../../src/lib/everyday-logging-ui';
+import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { showReminderToast } from '../../src/components/ReminderToast';
 
 // Food chips come from the per-taxon FOOD_VOCABULARY (src/lib/inverts.ts):
 // a mantis gets flies, an isopod gets leaf litter, not a tarantula feeder list.
@@ -57,10 +62,22 @@ export default function AddInvertFeedingScreen() {
   const [accepted, setAccepted] = useState(acceptedParam ? acceptedParam === 'true' : true);
   const [notes, setNotes] = useState(notesParam || '');
   const [saving, setSaving] = useState(false);
+  // One client_id for this form: a second press of Save, or a retry after an
+  // error, can only ever leave one feeding (offline outbox, double-tap fix).
+  const attempts = useAttemptIds(Infinity);
   /** How many prey items were offered (1..20). Only shown for taxa that count prey. */
   const [quantity, setQuantity] = useState(quantityParam ? clampQuantity(quantityParam) : 1);
 
-  useEffect(() => { if (id) getInvert(id).then((i) => setTaxon(i.taxon)).catch(() => {}); }, [id]);
+  /** Offline and this animal was never opened on this phone: the form can't know its food list. */
+  const [offlineMiss, setOfflineMiss] = useState(false);
+  const loadTaxon = React.useCallback(() => {
+    if (!id) return;
+    setOfflineMiss(false);
+    getInvert(id)
+      .then((i) => setTaxon(i.taxon))
+      .catch((err) => { if (isOfflineError(err)) setOfflineMiss(true); });
+  }, [id]);
+  useEffect(() => { loadTaxon(); }, [loadTaxon]);
 
   // Once the taxon is known: a new feeding defaults to that taxon's most common
   // food; an edit selects what was recorded (or "Other" + the recorded text).
@@ -78,7 +95,7 @@ export default function AddInvertFeedingScreen() {
   }, [taxon, foodReady, isEdit, food_type]);
 
   const handleSave = async () => {
-    if (!id || !taxon) return;
+    if (!id || !taxon || saving) return;
     try {
       setSaving(true);
       const payload: { fed_at: string; food_type: string | null; food_size?: string | null; accepted: boolean; notes: string | null; quantity?: number } = {
@@ -96,14 +113,30 @@ export default function AddInvertFeedingScreen() {
       if (isEdit && logId) {
         await updateInvertFeeding(logId, payload);
       } else {
-        await createInvertFeeding(taxon, id, payload);
+        const res = await createInvertFeeding(taxon, id, payload, { clientId: attempts.idFor('form') });
+        attempts.settle('form');
+        notifyQueued(res, showReminderToast);
       }
       router.back();
-    } catch (err) { Alert.alert('Could not save', err instanceof Error ? err.message : 'Something went wrong.'); }
+    } catch (err) {
+      attempts.settle('form');
+      Alert.alert(
+        err instanceof NotSavedError ? 'Not saved' : 'Could not save',
+        err instanceof Error ? err.message : 'Something went wrong.',
+      );
+    }
     finally { setSaving(false); }
   };
 
   const styles = makeStyles(colors, layout);
+  if (offlineMiss && !taxon) {
+    return (
+      <View style={styles.flex}>
+        <AppHeader title={isEdit ? 'Edit feeding' : 'Log feeding'} leftAction={<TouchableOpacity onPress={() => router.back()}><MaterialCommunityIcons name="chevron-left" size={28} color={iconColor} /></TouchableOpacity>} />
+        <NotAvailableOffline onRetry={loadTaxon} onBack={router.canGoBack() ? () => router.back() : undefined} />
+      </View>
+    );
+  }
   return (
     <View style={styles.flex}>
       <AppHeader title={isEdit ? 'Edit feeding' : 'Log feeding'} leftAction={<TouchableOpacity onPress={() => router.back()}><MaterialCommunityIcons name="chevron-left" size={28} color={iconColor} /></TouchableOpacity>} />

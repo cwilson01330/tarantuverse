@@ -15,6 +15,14 @@ import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { isOfflineError } from '../../src/lib/offline/detect';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import {
+  FED_WAITING, QUEUED_TOAST, WAITING_TO_SEND, entryTime, isFedWhilePending, pendingFeedingLabel, pendingFeedingsFor,
+} from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -107,6 +115,9 @@ function InvertDetailScreen() {
   // Offline mode: bar while anything shown came from the phone's copy;
   // `offlineMiss` = the animal itself failed offline and isn't on this phone.
   const offline = useScreenOffline();
+  // Offline outbox: this animal's feedings waiting to send (spec 2026-12-01 s4).
+  const { pending: pendingLogs } = usePendingLogs(id);
+  const feedAttempts = useAttemptIds();
   const [offlineMiss, setOfflineMiss] = useState(false);
   const loadedOnce = useRef(false);
   /** Slices that failed to load on the last fetch (empty = all good). */
@@ -256,6 +267,8 @@ function InvertDetailScreen() {
   }, [id]);
 
   useFocusEffect(useCallback(() => { fetchAll(); }, [fetchAll]));
+  // Waiting entries were sent: reload, so the verdict and premolt come from the server.
+  useRefetchOnOutboxSent(() => fetchAll());
 
   // Refresh only what an in-place action changed (2026-10-20). A quick "Fed"
   // used to rerun fetchAll: all ~11 requests again, plus the full-screen
@@ -584,6 +597,16 @@ function InvertDetailScreen() {
         detail: 'Feeding reminders pick up again on their own.',
       };
     }
+    // A meal waiting to send: no due / overdue claim until the server has it
+    // (the pause verdicts above stay).
+    if (id && isFedWhilePending(id, pendingLogs)) {
+      return {
+        tone: 'muted' as const,
+        icon: 'cloud-upload-outline',
+        headline: FED_WAITING,
+        detail: QUEUED_TOAST,
+      };
+    }
     if (d === null || d === undefined) {
       // Same words the lists use: "Due · no meal logged yet" when it is
       // overdue with no feeding on record, "First meal not logged" when a first
@@ -665,16 +688,23 @@ function InvertDetailScreen() {
   const handleMarkFed = async () => {
     if (!invert || markingFed) return;
     setMarkingFed(true);
+    const key = `${id}|fed`;
     try {
-      await createInvertFeeding(invert.taxon, id!, {
+      const res = await createInvertFeeding(invert.taxon, id!, {
         fed_at: new Date().toISOString(),
         food_type: lastPrey,
         accepted: true,
-      });
+      }, { clientId: feedAttempts.idFor(key) });
+      if (res.queued) {
+        // Shown below as "Fed · waiting to send"; the server isn't reachable to refresh from.
+        notifyQueued(res, showReminderToast);
+        return;
+      }
       await refreshSlices(['invert', 'feedings', 'feedingStats']);
     } catch (err) {
-      Alert.alert('Could not log feeding', getErrorMessage(err));
+      Alert.alert('Could not log feeding', err instanceof NotSavedError ? err.message : getErrorMessage(err));
     } finally {
+      feedAttempts.settle(key);
       setMarkingFed(false);
     }
   };
@@ -686,6 +716,19 @@ function InvertDetailScreen() {
   // hard-capped each at 5 entries with no way to see more — a year of feedings
   // was simply unreachable on this screen.
   const timeline: TimelineEntry[] = [
+    // Logged on this phone while offline, not sent yet: plain rows, no edit
+    // or delete (there is nothing on the server to change yet).
+    ...(id ? pendingFeedingsFor(id, pendingLogs) : []).map((e): TimelineEntry => ({
+      id: `p-${e.id}`,
+      kind: 'feeding',
+      at: entryTime(e),
+      title: pendingFeedingLabel(e),
+      trailing: WAITING_TO_SEND,
+      trailingTone: 'muted',
+      canChange: false,
+      onEdit: () => undefined,
+      onDelete: () => undefined,
+    })),
     ...feedings.map((f): TimelineEntry => ({
       id: `f-${f.id}`,
       kind: 'feeding',

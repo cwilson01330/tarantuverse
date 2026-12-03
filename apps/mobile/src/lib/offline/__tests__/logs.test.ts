@@ -1,0 +1,674 @@
+/**
+ * Feedings through the offline outbox (offline mode, Task 7).
+ *
+ * The real axios instance and interceptors run (src/services/api.ts); only
+ * the transport (a fake adapter) and AsyncStorage (an in-memory map) are fake.
+ * Review focus 1: a keeper with a connection gets today's request plus a
+ * client_id and nothing else, so `online create posts immediately` comes first.
+ */
+import { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios';
+
+// babel-preset-expo turns process.env.EXPO_PUBLIC_* into this ESM module, which
+// jest doesn't transform. Same values, plain CommonJS.
+jest.mock('expo/virtual/env', () => ({ env: process.env }));
+
+const mockStore = new Map<string, string>();
+const mockFail = { outboxWrite: false };
+jest.mock('@react-native-async-storage/async-storage', () => {
+  const api = {
+    getItem: jest.fn(async (k: string) => (mockStore.has(k) ? (mockStore.get(k) as string) : null)),
+    setItem: jest.fn(async (k: string, v: string) => {
+      if (mockFail.outboxWrite && k.startsWith('offline_outbox_v1')) throw new Error('disk full');
+      mockStore.set(k, v);
+    }),
+    removeItem: jest.fn(async (k: string) => {
+      mockStore.delete(k);
+    }),
+    getAllKeys: jest.fn(async () => [...mockStore.keys()]),
+    multiRemove: jest.fn(async (keys: string[]) => {
+      for (const k of keys) mockStore.delete(k);
+    }),
+  };
+  return { __esModule: true, default: api, ...api };
+});
+
+const mockAppState: { listener: ((s: string) => void) | null } = { listener: null };
+jest.mock(
+  'react-native',
+  () => ({
+    AppState: {
+      addEventListener: (_: string, fn: (s: string) => void) => {
+        mockAppState.listener = fn;
+        return { remove: () => (mockAppState.listener = null) };
+      },
+    },
+  }),
+  { virtual: true },
+);
+
+import { apiClient, API_BASE, setSimulateOffline } from '../../../services/api';
+import { queueLog, queueBulkFeedings, tvOutbox, NotSavedError, notifyQueued, OUTBOX_POST_TIMEOUT_MS } from '../logs';
+import {
+  flushOutbox,
+  flushForSignedInUser,
+  startOutboxFlushTriggers,
+  deleteAccountWithOutbox,
+  FLUSH_DEBOUNCE_MS,
+} from '../flushTriggers';
+import { outboxEvents, OUTBOX_SENT } from '../events';
+import { createAttemptIds } from '../attempts';
+import {
+  FED_WAITING,
+  QUEUED_TOAST,
+  REFUSED_WAITING,
+  isFedWhilePending,
+  pendingFeedingTag,
+  rejectedNoticeTitle,
+} from '../pending';
+import type { OutboxEntry } from '../outbox';
+
+const A = '3f2b8c1e-1111-4222-8333-444455556666';
+const B = '3f2b8c1e-2222-4222-8333-444455556666';
+const C = '3f2b8c1e-3333-4222-8333-444455556666';
+const USER_A = { id: 'user-a', username: 'a' };
+const USER_B = { id: 'user-b', username: 'b' };
+
+type Reply = { status: number; data: unknown } | 'network' | 'timeout';
+/** Replies by "METHOD path"; a function sees the parsed body. */
+let replies: Record<string, Reply | ((body: any) => Reply)> = {};
+type Call = { method: string; path: string; body: any; timeout: number | undefined; auth: string | undefined };
+const calls: Call[] = [];
+
+const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
+  const path = String(config.url).replace(API_BASE, '').split('?')[0];
+  const method = String(config.method).toUpperCase();
+  const body = typeof config.data === 'string' && config.data ? JSON.parse(config.data) : config.data;
+  calls.push({ method, path, body, timeout: config.timeout, auth: config.headers?.Authorization as string | undefined });
+  const found = replies[`${method} ${path}`];
+  const r = (typeof found === 'function' ? found(body) : found) ?? { status: 404, data: { detail: 'Not Found' } };
+  if (r === 'network') throw new AxiosError('Network Error', AxiosError.ERR_NETWORK, config);
+  if (r === 'timeout') throw new AxiosError('timeout of 8000ms exceeded', AxiosError.ECONNABORTED, config);
+  const response = { data: r.data, status: r.status, statusText: String(r.status), headers: {}, config };
+  if (r.status >= 200 && r.status < 300) return response;
+  throw new AxiosError(`Request failed with status code ${r.status}`, AxiosError.ERR_BAD_RESPONSE, config, null, response);
+};
+
+const settle = async () => {
+  for (let i = 0; i < 8; i++) await new Promise<void>((r) => setTimeout(r, 0));
+};
+
+const signIn = (user: { id: string } | null, token = 'tok') => {
+  if (user) {
+    mockStore.set('user', JSON.stringify(user));
+    mockStore.set('auth_token', token);
+  } else {
+    mockStore.delete('user');
+    mockStore.delete('auth_token');
+  }
+};
+
+const posts = () => calls.filter((c) => c.method === 'POST');
+
+/** A fake feeding server: one row per client_id, a replay returns the first row. */
+function feedingServer() {
+  const rows = new Map<string, { id: string; animal: string; accepted: boolean }>();
+  let n = 0;
+  const handler = (animal: string) => (body: any): Reply => {
+    const cid = body?.client_id;
+    if (cid && rows.has(cid)) {
+      const row = rows.get(cid)!;
+      if (row.animal !== animal) {
+        return { status: 409, data: { detail: 'This entry was already saved for a different animal.', code: 'client_id_conflict' } };
+      }
+      return { status: 200, data: row };
+    }
+    const row = { id: `row-${++n}`, animal, accepted: body?.accepted !== false };
+    if (cid) rows.set(cid, row);
+    return { status: 201, data: row };
+  };
+  return { rows, handler, count: () => n };
+}
+
+beforeAll(() => {
+  apiClient.defaults.adapter = adapter;
+});
+
+beforeEach(async () => {
+  jest.useRealTimers();
+  mockStore.clear();
+  mockFail.outboxWrite = false;
+  replies = {};
+  calls.length = 0;
+  await setSimulateOffline(false);
+  signIn(USER_A);
+});
+
+describe('queueLog', () => {
+  test('online create posts immediately', async () => {
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+
+    const res = await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: '2026-12-02T10:00:00.000Z', accepted: true });
+
+    expect(res.queued).toBe(false);
+    expect(res.result).toEqual({ id: 'row-1', animal: A, accepted: true });
+    expect(posts()).toHaveLength(1);
+    // Today's body, plus a client_id. Nothing else changes.
+    const { client_id, ...rest } = posts()[0].body;
+    expect(rest).toEqual({ fed_at: '2026-12-02T10:00:00.000Z', accepted: true });
+    expect(client_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(posts()[0].timeout).toBe(OUTBOX_POST_TIMEOUT_MS);
+    expect(OUTBOX_POST_TIMEOUT_MS).toBe(8000);
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+  });
+
+  test('GETs keep the 30 s timeout', async () => {
+    replies['GET /inverts/'] = { status: 200, data: [] };
+    await apiClient.get('/inverts/');
+    expect(calls[0].timeout).toBe(30000);
+  });
+
+  test('offline create queues and toasts', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'network';
+    const changed = jest.fn();
+    const off = outboxEvents.on('outbox:changed', changed);
+
+    const res = await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: '2026-12-02T10:00:00.000Z', accepted: false });
+    off();
+
+    expect(res.queued).toBe(true);
+    const waiting = await tvOutbox.list(USER_A.id);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({
+      id: posts()[0].body.client_id, // the id sent IS the entry id
+      accountId: USER_A.id,
+      app: 'tv',
+      mutationKey: ['feeding', 'create'],
+      animalId: A,
+      variables: {
+        path: `/inverts/${A}/feedings`,
+        body: { fed_at: '2026-12-02T10:00:00.000Z', accepted: false, client_id: posts()[0].body.client_id },
+      },
+    });
+    expect(changed).toHaveBeenCalled();
+
+    const show = jest.fn();
+    notifyQueued(res, show);
+    expect(show).toHaveBeenCalledWith("Saved on this phone · sends when you're back online");
+    expect(QUEUED_TOAST).toBe("Saved on this phone · sends when you're back online");
+    // An online save shows nothing new.
+    const show2 = jest.fn();
+    notifyQueued({ queued: false }, show2);
+    expect(show2).not.toHaveBeenCalled();
+  });
+
+  test('a timeout, a 503 and Simulate offline all queue', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'timeout';
+    expect((await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).queued).toBe(true);
+    replies[`POST /inverts/${A}/feedings`] = { status: 503, data: {} };
+    expect((await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).queued).toBe(true);
+    await setSimulateOffline(true);
+    expect((await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).queued).toBe(true);
+    expect(await tvOutbox.list(USER_A.id)).toHaveLength(3);
+  });
+
+  test('a server refusal behaves exactly as today: it throws and nothing is queued', async () => {
+    replies[`POST /inverts/${A}/feedings`] = { status: 409, data: { detail: 'This animal has died.' } };
+    await expect(queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).rejects.toMatchObject({
+      response: { status: 409 },
+    });
+    replies[`POST /inverts/${A}/feedings`] = { status: 401, data: {} };
+    await expect(queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).rejects.toMatchObject({
+      response: { status: 401 },
+    });
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+  });
+
+  test('a failed save on the phone says the entry was NOT saved', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'network';
+    mockFail.outboxWrite = true;
+    const err = await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true }).catch((e) => e);
+    expect(err).toBeInstanceOf(NotSavedError);
+    expect(err.message).toMatch(/not saved/i);
+  });
+
+  test('a second tap reuses the client_id and gets the first row', async () => {
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    let t = 1_000_000;
+    const attempts = createAttemptIds({ now: () => t });
+
+    // Two presses of the same button, 6 seconds apart (the production double).
+    const first = attempts.idFor(`${A}|fed`);
+    const r1 = await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true }, { clientId: first });
+    attempts.settle(`${A}|fed`);
+    t += 6000;
+    const second = attempts.idFor(`${A}|fed`);
+    const r2 = await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true }, { clientId: second });
+
+    expect(second).toBe(first);
+    expect(posts().map((c) => c.body.client_id)).toEqual([first, first]);
+    expect(r2.result).toEqual(r1.result);
+    expect(server.count()).toBe(1);
+    // Refused is a different feeding, and a press long after is a new one.
+    expect(attempts.idFor(`${A}|refused`)).not.toBe(first);
+    t += 10 * 60 * 1000;
+    expect(attempts.idFor(`${A}|fed`)).not.toBe(first);
+    // A form keeps its id for every retry.
+    const form = createAttemptIds({ reuseMs: Infinity, now: () => t });
+    const f1 = form.idFor('form');
+    form.settle('form');
+    t += 60 * 60 * 1000;
+    expect(form.idFor('form')).toBe(f1);
+  });
+
+  test('a press while the first save is still in flight reuses the id', () => {
+    const attempts = createAttemptIds();
+    const a = attempts.idFor('k');
+    expect(attempts.idFor('k')).toBe(a);
+  });
+});
+
+describe('Feeding Day bulk', () => {
+  test('online bulk is unchanged plus client_ids', async () => {
+    replies['POST /inverts/bulk-feedings'] = { status: 200, data: { created_count: 2, created_ids: [A, B], skipped: [], resumed_ids: [] } };
+    const res = await queueBulkFeedings({ invert_ids: [A, B], accepted: true, food_type: 'Cricket', notes: undefined });
+
+    expect(res.queued).toBe(false);
+    expect(posts()).toHaveLength(1);
+    const { client_ids, ...rest } = posts()[0].body;
+    expect(rest).toEqual({ invert_ids: [A, B], accepted: true, food_type: 'Cricket' });
+    expect(Object.keys(client_ids).sort()).toEqual([A, B].sort());
+    expect(client_ids[A]).not.toBe(client_ids[B]);
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+  });
+
+  test('queued bulk splits per animal', async () => {
+    replies['POST /inverts/bulk-feedings'] = 'network';
+    const ids = { [A]: 'aaaaaaaa-0000-4000-8000-000000000001', [B]: 'aaaaaaaa-0000-4000-8000-000000000002', [C]: 'aaaaaaaa-0000-4000-8000-000000000003' };
+    const res = await queueBulkFeedings({ invert_ids: [A, B, C], accepted: false, food_type: 'Roach' }, { clientIds: ids });
+
+    expect(res.queued).toBe(true);
+    if (!res.queued) throw new Error('unreachable');
+    expect(res.queuedIds).toEqual([A, B, C]);
+    expect(res.notSavedIds).toEqual([]);
+    // The failed bulk carried these same ids, so a bulk that did reach the server replays cleanly.
+    expect(posts()[0].body.client_ids).toEqual(ids);
+    const waiting = await tvOutbox.list(USER_A.id);
+    expect(waiting.map((e) => [e.animalId, e.id, e.variables.path])).toEqual([
+      [A, ids[A], `/inverts/${A}/feedings`],
+      [B, ids[B], `/inverts/${B}/feedings`],
+      [C, ids[C], `/inverts/${C}/feedings`],
+    ]);
+    for (const e of waiting) {
+      expect(e.variables.body).toEqual({ fed_at: expect.any(String), accepted: false, food_type: 'Roach', client_id: e.id });
+      expect(e.mutationKey).toEqual(['feeding', 'create']);
+    }
+    // One fed_at for the whole batch: the moment it was logged, not when it sends.
+    expect(new Set(waiting.map((e) => e.variables.body.fed_at)).size).toBe(1);
+
+    // Back online: one animal has died meanwhile. It fails alone; the rest save.
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    replies[`POST /inverts/${B}/feedings`] = { status: 409, data: { detail: 'This animal has died. New logs are closed.' } };
+    replies[`POST /inverts/${C}/feedings`] = server.handler(C);
+    const out = await flushOutbox();
+    expect(out).toEqual({ sent: 2, rejected: 1, held: false });
+    const rejected = await tvOutbox.rejected(USER_A.id);
+    expect(rejected.map((r) => [r.animalId, r.message])).toEqual([[B, 'This animal has died. New logs are closed.']]);
+    expect(rejectedNoticeTitle(rejected.length)).toBe("1 entry couldn't be saved");
+    expect(rejectedNoticeTitle(3)).toBe("3 entries couldn't be saved");
+  });
+
+  test('a bulk that reached the server but timed out replays to one row per animal', async () => {
+    const server = feedingServer();
+    // The server saves the batch, but the answer never arrives.
+    replies['POST /inverts/bulk-feedings'] = (body) => {
+      for (const id of body.invert_ids) server.handler(id)({ client_id: body.client_ids[id], accepted: body.accepted });
+      return 'timeout';
+    };
+    await queueBulkFeedings({ invert_ids: [A, B], accepted: true });
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    replies[`POST /inverts/${B}/feedings`] = server.handler(B);
+    expect(await flushOutbox()).toEqual({ sent: 2, rejected: 0, held: false });
+    expect(server.count()).toBe(2);
+  });
+
+  test('a phone storage failure part-way reports which animals were not saved', async () => {
+    replies['POST /inverts/bulk-feedings'] = 'network';
+    mockFail.outboxWrite = true;
+    const res = await queueBulkFeedings({ invert_ids: [A, B], accepted: true });
+    expect(res.queued).toBe(true);
+    if (!res.queued) throw new Error('unreachable');
+    expect(res.queuedIds).toEqual([]);
+    expect(res.notSavedIds).toEqual([A, B]);
+  });
+});
+
+describe('waiting entries on screen', () => {
+  const entry = (animalId: string, accepted: boolean | undefined, at = 1): OutboxEntry => ({
+    id: `id-${animalId}-${String(accepted)}-${at}`,
+    accountId: USER_A.id,
+    app: 'tv',
+    mutationKey: ['feeding', 'create'],
+    animalId,
+    variables: { path: `/inverts/${animalId}/feedings`, body: accepted === undefined ? { fed_at: 'x' } : { fed_at: 'x', accepted } },
+    createdAt: at,
+    attempts: 0,
+    nextTryAt: 0,
+  });
+
+  test('pending accepted feeding hides due badge', () => {
+    const pending = [entry(A, true), entry(B, false)];
+    expect(isFedWhilePending(A, pending)).toBe(true);
+    // A waiting refusal changes nothing about due dates.
+    expect(isFedWhilePending(B, pending)).toBe(false);
+    expect(isFedWhilePending(C, pending)).toBe(false);
+    // accepted omitted = the server's default, accepted.
+    expect(isFedWhilePending(C, [entry(C, undefined)])).toBe(true);
+    // A waiting molt is not a meal.
+    expect(isFedWhilePending(A, [{ ...entry(A, true), mutationKey: ['molt', 'create'] }])).toBe(false);
+
+    expect(pendingFeedingTag(A, pending)).toEqual({ label: 'Fed · waiting to send', fed: true });
+    expect(pendingFeedingTag(B, pending)).toEqual({ label: 'Refused · waiting to send', fed: false });
+    expect(pendingFeedingTag(C, pending)).toBeNull();
+    expect(FED_WAITING).toBe('Fed · waiting to send');
+    expect(REFUSED_WAITING).toBe('Refused · waiting to send');
+  });
+});
+
+describe('flushing', () => {
+  const queueOne = async (animal = A) => {
+    replies[`POST /inverts/${animal}/feedings`] = 'network';
+    await queueLog('feeding', animal, `/inverts/${animal}/feedings`, { fed_at: 'x', accepted: true });
+  };
+
+  test('sent flush emits outbox:sent', async () => {
+    await queueOne();
+    const sent = jest.fn();
+    const off = outboxEvents.on(OUTBOX_SENT, sent);
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+
+    expect(await flushOutbox()).toEqual({ sent: 1, rejected: 0, held: false });
+    expect(sent).toHaveBeenCalledTimes(1);
+    // Flush posts carry the 8 s timeout and the entry's own client_id.
+    const flushPost = posts()[posts().length - 1];
+    expect(flushPost.timeout).toBe(8000);
+    expect(flushPost.body.client_id).toBe(posts()[0].body.client_id);
+
+    // Nothing waiting: no event.
+    expect(await flushOutbox()).toEqual({ sent: 0, rejected: 0, held: false });
+    expect(sent).toHaveBeenCalledTimes(1);
+    off();
+  });
+
+  test('flush after timeout sends same client_id and leaves one row', async () => {
+    const server = feedingServer();
+    // Saved on the server, but the phone timed out waiting.
+    replies[`POST /inverts/${A}/feedings`] = (body) => {
+      server.handler(A)(body);
+      return 'timeout';
+    };
+    expect((await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).queued).toBe(true);
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    expect((await flushOutbox())?.sent).toBe(1);
+    expect(server.count()).toBe(1);
+  });
+
+  test('signed out never flushes', async () => {
+    await queueOne();
+    calls.length = 0;
+    signIn(null);
+    expect(await flushOutbox()).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
+  test("another account signed in: the first account's entries are held, never sent", async () => {
+    await queueOne();
+    calls.length = 0;
+    signIn(USER_B, 'tok-b');
+    replies[`POST /inverts/${A}/feedings`] = { status: 201, data: {} };
+    expect(await flushOutbox()).toEqual({ sent: 0, rejected: 0, held: false });
+    expect(calls).toEqual([]);
+    signIn(USER_A);
+    expect((await flushOutbox())?.sent).toBe(1);
+  });
+
+  test('a 401 while flushing holds the entry', async () => {
+    await queueOne();
+    replies[`POST /inverts/${A}/feedings`] = { status: 401, data: { detail: 'expired' } };
+    const out = await flushOutbox();
+    expect(out?.held).toBe(true);
+    // Held for that account, not dropped and not "couldn't be saved".
+    expect(await tvOutbox.list(USER_A.id)).toHaveLength(1);
+    expect(await tvOutbox.rejected(USER_A.id)).toEqual([]);
+  });
+
+  test('a 2xx triggers one debounced flush; the flush itself never triggers another', async () => {
+    await queueOne();
+    jest.useFakeTimers();
+    const stop = startOutboxFlushTriggers();
+    // App open flushes at once; it is offline right now, so the entry waits.
+    await jest.advanceTimersByTimeAsync(0);
+    calls.length = 0;
+
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    replies['GET /auth/me'] = { status: 200, data: USER_A };
+    // Let the backoff from the failed app-open attempt run out.
+    await jest.advanceTimersByTimeAsync(60_000);
+    calls.length = 0;
+    await queueOne(B);
+    replies[`POST /inverts/${B}/feedings`] = server.handler(B);
+    calls.length = 0;
+
+    await apiClient.get('/auth/me');
+    await apiClient.get('/auth/me');
+    await jest.advanceTimersByTimeAsync(FLUSH_DEBOUNCE_MS - 1);
+    expect(posts()).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1);
+    await jest.advanceTimersByTimeAsync(0);
+    // One flush for the two GETs, and its own 2xx answers start no other.
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${B}/feedings`]);
+    await jest.advanceTimersByTimeAsync(FLUSH_DEBOUNCE_MS * 3);
+    expect(posts()).toHaveLength(1);
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+    stop();
+    jest.useRealTimers();
+  });
+
+  test('returning to the app flushes', async () => {
+    const stop = startOutboxFlushTriggers();
+    await settle();
+    await queueOne();
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    calls.length = 0;
+    mockAppState.listener?.('active');
+    await settle();
+    await settle();
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${A}/feedings`]);
+    stop();
+  });
+});
+
+describe('backed-off entries send when the connection returns', () => {
+  /** An entry that already failed once, so it is waiting out its backoff. */
+  const queueBackedOff = async (animal = A) => {
+    replies[`POST /inverts/${animal}/feedings`] = 'network';
+    await queueLog('feeding', animal, `/inverts/${animal}/feedings`, { fed_at: 'x', accepted: true });
+    await flushOutbox(); // still offline: attempts 1, nextTryAt 30 s ahead
+    const [e] = await tvOutbox.list(USER_A.id);
+    expect(e.attempts).toBe(1);
+    expect(e.nextTryAt).toBeGreaterThan(Date.now());
+  };
+
+  test('entry in backoff sends on the next 2xx', async () => {
+    await queueBackedOff();
+    jest.useFakeTimers();
+    const stop = startOutboxFlushTriggers();
+    await jest.advanceTimersByTimeAsync(0);
+    const server = feedingServer();
+    replies[`POST /inverts/${A}/feedings`] = server.handler(A);
+    replies['GET /auth/me'] = { status: 200, data: USER_A };
+    calls.length = 0;
+    await apiClient.get('/auth/me'); // well inside the 30 s wait
+    await jest.advanceTimersByTimeAsync(FLUSH_DEBOUNCE_MS + 10);
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${A}/feedings`]);
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+    stop();
+    jest.useRealTimers();
+  });
+
+  test('returning to the app sends an entry that is in backoff', async () => {
+    await queueBackedOff();
+    const stop = startOutboxFlushTriggers();
+    await settle();
+    replies[`POST /inverts/${A}/feedings`] = feedingServer().handler(A);
+    calls.length = 0;
+    mockAppState.listener?.('active');
+    await settle();
+    await settle();
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${A}/feedings`]);
+    stop();
+  });
+
+  test('signing in sends an entry that is in backoff', async () => {
+    await queueBackedOff();
+    replies[`POST /inverts/${A}/feedings`] = feedingServer().handler(A);
+    calls.length = 0;
+    // A sign-in (the user id changed after start-up) is connection mode.
+    const out = await flushForSignedInUser(USER_A.id, { appOpen: false });
+    expect(out?.sent).toBe(1);
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${A}/feedings`]);
+  });
+
+  test('the start-up run of the signed-in user respects the backoff', async () => {
+    await queueBackedOff();
+    replies[`POST /inverts/${A}/feedings`] = feedingServer().handler(A);
+    calls.length = 0;
+    const out = await flushForSignedInUser(USER_A.id, { appOpen: true });
+    expect(out).toEqual({ sent: 0, rejected: 0, held: false });
+    expect(posts()).toEqual([]);
+    // Signed out: nothing to send, nothing posted.
+    signIn(null);
+    expect(await flushForSignedInUser(null, { appOpen: false })).toBeNull();
+    expect(posts()).toEqual([]);
+  });
+
+  test('account deletion sends an entry that is in backoff before it clears', async () => {
+    await queueBackedOff();
+    replies[`POST /inverts/${A}/feedings`] = { status: 201, data: { id: 'row-a' } };
+    replies['DELETE /auth/me'] = { status: 204, data: null };
+    calls.length = 0;
+    await deleteAccountWithOutbox(jest.fn(async () => undefined));
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([`POST /inverts/${A}/feedings`, 'DELETE /auth/me']);
+  });
+
+  test('the app-open flush stops at the first failure instead of trying every entry', async () => {
+    await queueOne2(A);
+    await queueOne2(B);
+    calls.length = 0;
+    const stop = startOutboxFlushTriggers();
+    await settle();
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${A}/feedings`]);
+    stop();
+  });
+
+  const queueOne2 = async (animal: string) => {
+    replies[`POST /inverts/${animal}/feedings`] = 'network';
+    await queueLog('feeding', animal, `/inverts/${animal}/feedings`, { fed_at: 'x', accepted: true });
+  };
+});
+
+describe('the signed-in account changes while saving or sending', () => {
+  test('a save that fails offline after another account signed in is NOT saved, and queued under nobody', async () => {
+    replies[`POST /inverts/${A}/feedings`] = () => {
+      signIn(USER_B, 'tok-b'); // the keeper switches accounts while the request is out
+      return 'network';
+    };
+    await expect(queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true })).rejects.toBeInstanceOf(
+      NotSavedError,
+    );
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+    expect(await tvOutbox.list(USER_B.id)).toEqual([]);
+  });
+
+  test('an entry made offline is filed under the account that was signed in when it was made', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'network';
+    await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true });
+    expect((await tvOutbox.list(USER_A.id)).map((e) => e.accountId)).toEqual([USER_A.id]);
+  });
+
+  test('a real account switch part-way through a flush holds the second entry, never posting it', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'network';
+    await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true });
+    replies[`POST /inverts/${B}/feedings`] = 'network';
+    await queueLog('feeding', B, `/inverts/${B}/feedings`, { fed_at: 'x', accepted: true });
+    calls.length = 0;
+    replies[`POST /inverts/${A}/feedings`] = () => {
+      signIn(USER_B, 'tok-b'); // switch right after the first send goes out
+      return { status: 201, data: { id: 'row-a' } };
+    };
+    replies[`POST /inverts/${B}/feedings`] = { status: 201, data: { id: 'row-b' } };
+
+    const out = await flushOutbox();
+
+    expect(posts().map((c) => c.path)).toEqual([`/inverts/${A}/feedings`]);
+    expect(posts().every((c) => c.auth === 'Bearer tok')).toBe(true);
+    expect(out?.sent).toBe(1);
+    expect((await tvOutbox.list(USER_A.id)).map((e) => e.animalId)).toEqual([B]);
+    expect(await tvOutbox.rejected(USER_A.id)).toEqual([]);
+  });
+});
+
+describe('account deletion', () => {
+  test('account deletion flushes then clears', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'network';
+    await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true });
+    replies[`POST /inverts/${B}/feedings`] = { status: 409, data: { detail: 'closed' } };
+    await queueLog('feeding', B, `/inverts/${B}/feedings`, { fed_at: 'x', accepted: true }).catch(() => undefined);
+    // B was refused online (not queued); make a rejected entry the long way.
+    replies[`POST /inverts/${B}/feedings`] = 'network';
+    await queueLog('feeding', B, `/inverts/${B}/feedings`, { fed_at: 'x', accepted: true });
+    replies[`POST /inverts/${B}/feedings`] = { status: 409, data: { detail: 'closed' } };
+    // A cached read for this account.
+    replies['GET /inverts/'] = { status: 200, data: [{ id: A }] };
+    await apiClient.get('/inverts/');
+    await settle();
+    expect([...mockStore.keys()].some((k) => k.startsWith('offline_cache_v1') && k.includes(USER_A.id))).toBe(true);
+
+    replies[`POST /inverts/${A}/feedings`] = { status: 201, data: { id: 'row-a' } };
+    replies['DELETE /auth/me'] = { status: 204, data: null };
+    calls.length = 0;
+    const logout = jest.fn(async () => {
+      mockStore.delete('user');
+      mockStore.delete('auth_token');
+    });
+
+    await deleteAccountWithOutbox(logout);
+
+    // First one send attempt, THEN the deletion.
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      `POST /inverts/${A}/feedings`,
+      `POST /inverts/${B}/feedings`,
+      'DELETE /auth/me',
+    ]);
+    expect(logout).toHaveBeenCalled();
+    // Nothing of this account is left on the phone.
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+    expect(await tvOutbox.rejected(USER_A.id)).toEqual([]);
+    expect([...mockStore.keys()].filter((k) => k.includes(USER_A.id))).toEqual([]);
+  });
+
+  test('a deletion that fails keeps the waiting entries', async () => {
+    replies[`POST /inverts/${A}/feedings`] = 'network';
+    await queueLog('feeding', A, `/inverts/${A}/feedings`, { fed_at: 'x', accepted: true });
+    replies['DELETE /auth/me'] = 'network';
+    const logout = jest.fn(async () => undefined);
+    await expect(deleteAccountWithOutbox(logout)).rejects.toBeTruthy();
+    expect(logout).not.toHaveBeenCalled();
+    expect(await tvOutbox.list(USER_A.id)).toHaveLength(1);
+  });
+});

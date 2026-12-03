@@ -64,6 +64,9 @@ import {
 import { CGD_BRAND_OPTIONS } from '../lib/cgd';
 import { useAuth } from '../contexts/AuthContext';
 import { can, useCollectionRole } from '../lib/co-keepers';
+import { notifyQueued } from '../lib/offline/logs';
+import { useAttemptIds } from '../lib/offline/attempts';
+import { showReminderToast } from '../components/ReminderToast';
 
 const PAUSE_REASON_LABELS: Record<string, string> = {
   hunger_strike: 'Hunger strike',
@@ -131,6 +134,11 @@ export function LogFeedingScreen() {
   // log shouldn't surface real-time suggestions for the current state
   // of the animal — the keeper is correcting historical data).
   const [suggestion, setSuggestion] = useState<PreySuggestion | null>(null);
+  // Offline outbox: this form keeps ONE client_id for every save attempt, so a
+  // second tap or a retry after a timeout returns the first row, never a
+  // second feeding. Saving needs only the animal id from the route, so it
+  // works offline even when this phone never loaded the animal.
+  const saveAttempts = useAttemptIds(Infinity);
 
   /** Pulls the animal record so we can show current pause state inline.
    *  Called on mount and again after the PauseFeedingSheet saves. */
@@ -297,7 +305,12 @@ export function LogFeedingScreen() {
       if (isEdit && feedingId) {
         await updateFeeding(feedingId as string, payload);
       } else {
-        await createFeeding(id as string, payload);
+        const res = await createFeeding(id as string, payload, {
+          clientId: saveAttempts.idFor('form'),
+        });
+        saveAttempts.settle('form');
+        // Kept on this phone: say so; it sends when the connection is back.
+        notifyQueued(res, showReminderToast);
         // No local per-meal reminder: the server's daily digest and per-animal
         // reminders replace it (Tarantuverse removed it in audit-2).
       }

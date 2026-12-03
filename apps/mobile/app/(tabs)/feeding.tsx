@@ -35,6 +35,12 @@ import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { isOfflineError } from '../../src/lib/offline/detect';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
+import { notifyQueued, queueBulkFeedings } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 
 interface FeedingStatus {
   id: string;
@@ -125,6 +131,10 @@ export default function FeedingDayScreen() {
   const [foodType, setFoodType] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  // Offline outbox: each animal keeps one client_id per outcome for a short
+  // while, so pressing Mark fed again (or a retry) can't log a second meal.
+  const feedAttempts = useAttemptIds();
+  const { pending: pendingLogs } = usePendingLogs();
 
   const itemsLoaded = useRef(false);
   const fetchStatus = useCallback(async () => {
@@ -163,6 +173,9 @@ export default function FeedingDayScreen() {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- offline's functions are stable
   }, []);
+
+  // Waiting feedings were sent: reload so the server's due dates come back.
+  useRefetchOnOutboxSent(() => fetchStatus());
 
   useFocusEffect(
     useCallback(() => {
@@ -280,22 +293,42 @@ export default function FeedingDayScreen() {
   };
 
   const submit = async () => {
-    if (selected.size === 0) return;
+    if (selected.size === 0 || submitting) return;
     setSubmitting(true);
+    const ids = Array.from(selected);
+    const keys = ids.map((id) => `${id}|${outcome}`);
     try {
-      const res = await apiClient.post<{
-        created_count: number;
-        skipped: any[];
-        resumed_ids: string[];
-      }>(
-        '/inverts/bulk-feedings',
+      // Online: the same bulk request as before plus client_ids. Offline: one
+      // waiting entry per animal (spec 2026-12-01 section 9 call 1).
+      const clientIds: Record<string, string> = {};
+      ids.forEach((id, i) => {
+        clientIds[id] = feedAttempts.idFor(keys[i]);
+      });
+      const out = await queueBulkFeedings(
         {
-          invert_ids: Array.from(selected),
+          invert_ids: ids,
           accepted: outcome === 'fed',
           food_type: foodType.trim() || undefined,
           notes: notes.trim() || undefined,
-        }
+        },
+        { clientIds },
       );
+      if (out.queued) {
+        setSheetOpen(false);
+        setSelected(new Set());
+        setFoodType('');
+        setNotes('');
+        setResumedNote('');
+        if (out.queuedIds.length > 0) notifyQueued(out, showReminderToast);
+        if (out.notSavedIds.length > 0) {
+          Alert.alert(
+            'Not saved',
+            `${out.notSavedIds.length} of ${ids.length} couldn't be stored on this phone and were not saved. Try again when you're back online.`,
+          );
+        }
+        return;
+      }
+      const res = { data: out.result };
       const n = res.data?.created_count ?? 0;
       const resumed = res.data?.resumed_ids?.length ?? 0;
       setSheetOpen(false);
@@ -324,6 +357,7 @@ export default function FeedingDayScreen() {
     } catch (e: any) {
       setLoadError(e?.response?.data?.detail || e?.message || 'Failed to log feeding');
     } finally {
+      keys.forEach((k) => feedAttempts.settle(k));
       setSubmitting(false);
     }
   };
@@ -331,6 +365,8 @@ export default function FeedingDayScreen() {
   const renderAnimal = (a: FeedingStatus) => {
           const isSel = selected.has(a.id);
           const pill = statusPill(a);
+          // A feeding waiting to send: tagged; an accepted one hides the due pill.
+          const pendingTag = pendingFeedingTag(a.id, pendingLogs);
           return (
             <TouchableOpacity
               key={a.id}
@@ -338,7 +374,7 @@ export default function FeedingDayScreen() {
               activeOpacity={0.7}
               accessibilityRole="checkbox"
               accessibilityState={{ checked: isSel }}
-              accessibilityLabel={`${displayName(a)}, ${pill.label}`}
+              accessibilityLabel={`${displayName(a)}, ${pendingTag?.fed ? pendingTag.label : pill.label}`}
               style={[
                 styles.row,
                 {
@@ -388,6 +424,11 @@ export default function FeedingDayScreen() {
                     </Text>
                   ) : null;
                 })()}
+                {pendingTag ? (
+                  <Text style={[styles.rowMeta, { color: colors.textSecondary }]} numberOfLines={1}>
+                    {pendingTag.label}
+                  </Text>
+                ) : null}
               </View>
               {/* The Paused pill is tappable — Feeding Day is where a keeper
                   notices a pause is stale ("this one's been paused since
@@ -406,7 +447,7 @@ export default function FeedingDayScreen() {
                     {resumingId === a.id ? 'Resuming…' : 'Paused ✕'}
                   </Text>
                 </TouchableOpacity>
-              ) : (
+              ) : pendingTag?.fed ? null : (
                 <View style={[styles.pill, { backgroundColor: `${pill.color}22` }]}>
                   <Text style={[styles.pillText, { color: pill.color }]}>{pill.label}</Text>
                 </View>

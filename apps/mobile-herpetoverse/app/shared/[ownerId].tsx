@@ -18,7 +18,13 @@ import SitterButton from '../../src/components/SitterButton';
 import { withErrorBoundary } from '../../src/components/ErrorBoundary';
 import { TYPE } from '../../src/theme/type';
 import { apiClient } from '../../src/services/api';
-import { ANIMAL_TAXA, isAnimalTaxon } from '../../src/lib/animals';
+import { ANIMAL_TAXA, createFeeding, isAnimalTaxon, quickFeedAnimal } from '../../src/lib/animals';
+import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
+import { pendingFeedingTag } from '../../src/lib/offline/pending';
+import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
+import { showReminderToast } from '../../src/components/ReminderToast';
 import {
   MEMBER_APP, ROLE_HELP, ROLE_LABEL, can, coKeeperErrorMessage, loadSharedWithMe, type SharedCollection,
 } from '../../src/lib/co-keepers';
@@ -59,6 +65,10 @@ function SharedCollectionScreen() {
   const [busy, setBusy] = useState<string | null>(null);
   const [done, setDone] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
+  // Offline outbox: co-keepers' feedings queue like the owner's (the server
+  // checks the role when they arrive; a refusal lands in "couldn't be saved").
+  const { pending: pendingLogs } = usePendingLogs();
+  const feedAttempts = useAttemptIds();
 
   const load = useCallback(async () => {
     if (!ownerId) return;
@@ -77,20 +87,25 @@ function SharedCollectionScreen() {
   }, [ownerId, user?.id]);
 
   useFocusEffect(useCallback(() => { void load(); }, [load]));
+  useRefetchOnOutboxSent(() => load());
 
   const log = async (id: string, accepted: boolean) => {
+    if (busy) return;
     setBusy(id);
+    const key = `${id}|${accepted ? 'fed' : 'refused'}`;
     try {
-      if (accepted) {
-        // Reuses the animal's last meal server-side, same as Feeding Day.
-        await apiClient.post(`/animals/${id}/quick-feed`);
-      } else {
-        await apiClient.post(`/animals/${id}/feedings`, { fed_at: new Date().toISOString(), accepted: false });
-      }
-      setDone((prev) => ({ ...prev, [id]: accepted ? 'Fed' : 'Refused' }));
+      const clientId = feedAttempts.idFor(key);
+      const res = accepted
+        ? // Reuses the animal's last meal server-side, same as Feeding Day.
+          await quickFeedAnimal(id, { clientId })
+        : await createFeeding(id, { fed_at: new Date().toISOString(), accepted: false }, { clientId });
+      // Queued: the row shows "Fed · waiting to send" from the outbox instead.
+      if (res.queued) notifyQueued(res, showReminderToast);
+      else setDone((prev) => ({ ...prev, [id]: accepted ? 'Fed' : 'Refused' }));
     } catch (e) {
-      Alert.alert("That didn't save", coKeeperErrorMessage(e));
+      Alert.alert("That didn't save", e instanceof NotSavedError ? e.message : coKeeperErrorMessage(e));
     } finally {
+      feedAttempts.settle(key);
       setBusy(null);
     }
   };
@@ -147,6 +162,10 @@ function SharedCollectionScreen() {
                 </TouchableOpacity>
                 {done[d.id] ? (
                   <Text style={[TYPE.bodyStrong, { color: colors.success }]}>✓ {done[d.id]}</Text>
+                ) : pendingFeedingTag(d.id, pendingLogs) ? (
+                  <Text style={[TYPE.bodyStrong, { color: colors.textSecondary }]}>
+                    {pendingFeedingTag(d.id, pendingLogs)!.label}
+                  </Text>
                 ) : canLog ? (
                   <View style={styles.row}>
                     <View style={styles.flexBtn}>

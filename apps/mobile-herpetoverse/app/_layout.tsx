@@ -23,6 +23,7 @@ import { initializeIAP, endIAP } from '../src/services/iap';
 import { apiClient } from '../src/services/api';
 import { cancelAllFeedingReminders } from '../src/services/notifications';
 import { ReminderToast, showReminderToast } from '../src/components/ReminderToast';
+import { flushForSignedInUser, startOutboxFlushTriggers } from '../src/lib/offline/flushTriggers';
 import {
   handleNotificationResponse,
   registerReminderCategories,
@@ -123,6 +124,28 @@ function ReminderBridge() {
   return null;
 }
 
+/**
+ * Offline outbox (spec 2026-12-01 section 4): sends entries logged without a
+ * connection on app open, on return to the foreground and after requests
+ * succeed again. A sign-in sends that account's held entries at once, backoff
+ * or not (connection mode). Signed out = nothing is sent. Mirrors
+ * Tarantuverse's OutboxBridge.
+ */
+function OutboxBridge() {
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
+  useEffect(() => startOutboxFlushTriggers(), []);
+  // The first run is the start-up user (app open: respects backoff); every
+  // later change of user id is a sign-in (connection mode) or a sign-out.
+  const firstRun = useRef(true);
+  useEffect(() => {
+    const appOpen = firstRun.current;
+    firstRun.current = false;
+    void flushForSignedInUser(userId, { appOpen });
+  }, [userId]);
+  return null;
+}
+
 function RootLayoutContent() {
   const { isLoading } = useAuth();
   const { colors } = useTheme();
@@ -172,6 +195,7 @@ function RootLayoutContent() {
       <StatusBar style="light" />
       <PostHogBridge />
       <ReminderBridge />
+      <OutboxBridge />
       <UpdateBanner />
       <Stack
         screenOptions={{

@@ -14,6 +14,7 @@
  * apiClient baseURL already includes /api/v1 — paths start at the resource.
  */
 import { apiClient } from '../services/api';
+import { queueLog } from './offline/logs';
 
 // ---------------------------------------------------------------------------
 // Taxon registry — the single source of truth for the generic screens.
@@ -704,9 +705,21 @@ export async function getInvertFeedingStats(id: string): Promise<InvertFeedingSt
   return res.data;
 }
 
-export async function createInvertFeeding(_taxon: InvertTaxon, id: string, payload: { fed_at: string; food_type?: string | null; food_size?: string | null; accepted?: boolean; notes?: string | null; quantity?: number }): Promise<InvertFeedingLog> {
-  const { data } = await apiClient.post<InvertFeedingLog>(`/inverts/${id}/feedings`, payload);
-  return data;
+/**
+ * Log a feeding. Goes through the offline outbox (src/lib/offline/logs.ts):
+ * online it is today's POST plus a client_id and returns the saved row
+ * (`queued: false`); offline the entry is kept on this phone and sent later
+ * (`queued: true`, no row yet - the caller shows the "Saved on this phone"
+ * toast). Pass `clientId` from useAttemptIds so a second press reuses it.
+ */
+export async function createInvertFeeding(
+  _taxon: InvertTaxon,
+  id: string,
+  payload: { fed_at: string; food_type?: string | null; food_size?: string | null; accepted?: boolean; notes?: string | null; quantity?: number },
+  opts?: { clientId?: string },
+): Promise<{ queued: boolean; log: InvertFeedingLog | null }> {
+  const res = await queueLog('feeding', id, `/inverts/${id}/feedings`, payload, opts);
+  return { queued: res.queued, log: res.queued ? null : (res.result as InvertFeedingLog) };
 }
 export async function listInvertMolts(_taxon: InvertTaxon, id: string): Promise<InvertMoltLog[]> {
   const { data } = await apiClient.get<InvertMoltLog[]>(`/inverts/${id}/molts`);

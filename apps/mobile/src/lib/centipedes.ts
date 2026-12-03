@@ -392,6 +392,7 @@ export async function listCentipedeFeedings(
   return data;
 }
 
+// Legacy helper with no caller: posts directly. Must go through queueLog (offline/logs.ts) if it ever gets a caller.
 export async function createCentipedeFeeding(
   centipedeId: string,
   payload: CentipedeFeedingCreate,
