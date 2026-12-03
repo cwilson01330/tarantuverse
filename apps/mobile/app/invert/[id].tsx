@@ -80,6 +80,7 @@ import { useAuth } from '../../src/contexts/AuthContext';
 import { formatLengthMm, formatTempRange, stripUnit } from '../../src/lib/units';
 import { feedingStatusText } from '../../src/lib/first-feeding';
 import { pauseLabel } from '../../src/lib/post-molt';
+import { NOTE_CLAMP_LINES, isLongSubtitle, logSubtitle, pendingNote } from '../../src/lib/log-notes';
 import { ROLE_HELP, ROLE_LABEL, attribution, can, canChangeEntry, useCollectionRole } from '../../src/lib/co-keepers';
 
 function InvertDetailScreen() {
@@ -725,6 +726,7 @@ function InvertDetailScreen() {
       title: pendingFeedingLabel(e),
       trailing: WAITING_TO_SEND,
       trailingTone: 'muted',
+      subtitle: pendingNote(e.variables.body),
       canChange: false,
       onEdit: () => undefined,
       onDelete: () => undefined,
@@ -754,7 +756,7 @@ function InvertDetailScreen() {
       trailing: f.accepted ? 'Accepted' : 'Refused',
       trailingTone: f.accepted ? 'good' : 'bad',
       // Attribution only for sitters and co-keepers; the owner's own need no label.
-      subtitle: attribution(f),
+      subtitle: logSubtitle(f.notes, attribution(f)),
       canChange: mayChange(f),
       onEdit: () => editFeeding(f),
       onDelete: () => confirmDeleteLog('feeding', () => deleteInvertFeeding(f.id), ['invert', 'feedings', 'feedingStats']),
@@ -764,7 +766,7 @@ function InvertDetailScreen() {
       kind: 'molt',
       at: m.molted_at,
       title: 'Molted',
-      subtitle: attribution(m),
+      subtitle: logSubtitle(m.notes, attribution(m)),
       canChange: mayChange(m),
       onEdit: () => editMolt(m),
       onDelete: () => confirmDeleteLog('molt', () => deleteInvertMolt(m.id), ['invert', 'molts', 'growth']),
@@ -793,7 +795,7 @@ function InvertDetailScreen() {
       title: c.substrate_type ? `Substrate changed — ${c.substrate_type}` : 'Substrate changed',
       trailing: c.substrate_depth ?? undefined,
       trailingTone: 'muted',
-      subtitle: attribution(c),
+      subtitle: logSubtitle(c.notes, attribution(c)),
       canChange: mayChange(c),
       onEdit: () => editSubstrate(c),
       onDelete: () => confirmDeleteLog('substrate change', () => deleteInvertSubstrateChange(c.id), ['invert', 'substrate']),
@@ -1284,6 +1286,41 @@ function InvertDetailScreen() {
         </CollapsibleRow>
       )}
 
+      {/* The animal's own notes, open and directly above the history so a keeper
+          reads what they wrote without hunting for it. Keepers get an Edit
+          button; nothing renders when there are no notes. */}
+      {invert.notes?.trim() ? (
+        <View
+          style={{
+            marginHorizontal: SPACING.lg,
+            marginVertical: SPACING.xs,
+            borderRadius: layout.radius.md,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: colors.border,
+            backgroundColor: colors.surface,
+            paddingVertical: 11,
+            paddingHorizontal: 14,
+            gap: SPACING.sm,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: SPACING.md }}>
+            <MaterialCommunityIcons name="note-text-outline" size={18} color={colors.accent} />
+            <Text style={[TYPE.bodyStrong, { color: colors.textPrimary, flex: 1 }]}>Notes</Text>
+            {canKeep ? (
+              <TouchableOpacity
+                onPress={() => router.push(`/invert/edit?id=${id}` as any)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Edit notes"
+              >
+                <Text style={[TYPE.bodyStrong, { color: colors.accent }]}>Edit</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <Text style={styles.notes}>{invert.notes}</Text>
+        </View>
+      ) : null}
+
       {/* One interleaved history. Long-press a row to edit or delete it —
           the same gesture the photo strip already uses. Putting a pencil and
           a bin on every row (the old LogSection treatment) meant three tap
@@ -1374,7 +1411,11 @@ function InvertDetailScreen() {
                     most useful thing in the list — "lost most of leg III right
                     in a fall from the lid" is the record; "Injury" is a label. */}
                 {e.subtitle ? (
-                  <Text style={styles.timelineSubtitle} numberOfLines={2}>{e.subtitle}</Text>
+                  <TimelineSubtitle
+                    text={e.subtitle}
+                    style={styles.timelineSubtitle}
+                    linkColor={colors.accent}
+                  />
                 ) : null}
               </View>
               {e.trailing ? (
@@ -1613,18 +1654,6 @@ function InvertDetailScreen() {
       </Section>
       </View>
 
-      {invert.notes ? (
-        <CollapsibleRow
-          icon="note-text-outline"
-          title="Notes"
-          preview={invert.notes.replace(/\s+/g, ' ').trim()}
-          expanded={!!openRows.notes}
-          onToggle={() => toggleRow('notes')}
-          colors={colors}
-        >
-          <Text style={styles.notes}>{invert.notes}</Text>
-        </CollapsibleRow>
-      ) : null}
       </ScrollView>
 
       {/* Pinned action bar. Inverts had NO quick-log affordance at all — the
@@ -1736,6 +1765,31 @@ function InvertDetailScreen() {
         initialIndex={viewerIndex ?? 0}
         onClose={() => setViewerIndex(null)}
       />
+    </View>
+  );
+}
+
+/**
+ * A history row's second line: the keeper's note, cut off at three lines with
+ * "More" to read the rest. The control is its own touch target, so tapping it
+ * does not open the row's edit menu. Module scope (see CollapsibleRow).
+ */
+function TimelineSubtitle({ text, style, linkColor }: { text: string; style: any; linkColor: string }) {
+  const [open, setOpen] = useState(false);
+  const long = isLongSubtitle(text);
+  return (
+    <View>
+      <Text style={style} numberOfLines={open ? undefined : NOTE_CLAMP_LINES}>{text}</Text>
+      {long ? (
+        <TouchableOpacity
+          onPress={() => setOpen((v) => !v)}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 12 }}
+          accessibilityRole="button"
+          accessibilityLabel={open ? 'Show less of this note' : 'Show the whole note'}
+        >
+          <Text style={[TYPE.caption, { color: linkColor, marginTop: 2 }]}>{open ? 'Less' : 'More'}</Text>
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 }

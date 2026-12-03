@@ -26,6 +26,7 @@
  */
 
 import Link from 'next/link'
+import { isLongNote, rowNote } from '@/lib/logNotes'
 import { useRouter } from 'next/navigation'
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import {
@@ -539,6 +540,22 @@ export default function AnimalDetailClient({ animalId }: { animalId: string }) {
           animals too (access.canKeep ignores `closed`). The card hides itself
           unless the owner can add expenses or this animal has a share. */}
       {access.canKeep && <CostOfKeepingCard animalId={animal.id} ownerId={animal.user_id} />}
+
+      {/* The animal's own notes, open and above the logs. Keepers get an Edit
+          link; nothing renders when there are none. */}
+      {animal.notes?.trim() && (
+        <Section title="Notes">
+          <p className="text-sm text-neutral-300 whitespace-pre-line">{animal.notes}</p>
+          {access.canKeep && !closed && (
+            <Link
+              href={`/app/reptiles/${animal.id}/edit`}
+              className="inline-block text-sm font-semibold text-herp-lime hover:underline"
+            >
+              Edit
+            </Link>
+          )}
+        </Section>
+      )}
 
       <Section title="Weight">
         {weightError && <InlineError message={weightError} />}
@@ -1442,9 +1459,7 @@ function WeightLogList({
             <span className="text-[10px] uppercase tracking-wider text-neutral-500 px-1.5 py-0.5 rounded bg-neutral-800/60 flex-shrink-0">
               {WEIGHT_CONTEXT_LABELS[l.context] || l.context}
             </span>
-            <span className="text-neutral-400 text-xs truncate flex-1">
-              {l.notes}
-            </span>
+            <RowNote notes={l.notes} />
             <AttributionChip entry={l} />
             {onShare && access.canKeep && !access.closed && (
               <ShareRowButton label="weigh-in" onShare={() => onShare(l.id)} />
@@ -2284,9 +2299,7 @@ function FeedingList({
                   )}
                 </span>
               )}
-              <span className="text-neutral-400 text-xs truncate flex-1 min-w-0">
-                {f.notes}
-              </span>
+              <RowNote notes={f.notes} />
               {canChangeEntry(access, f) && <>
                 {onEdit && (
                   <EditRowButton label="feeding" onEdit={() => onEdit(f)} />
@@ -2528,9 +2541,7 @@ function ShedList({
                 Retained
               </span>
             )}
-            <span className="text-neutral-400 text-xs truncate flex-1 min-w-0">
-              {s.notes}
-            </span>
+            <RowNote notes={s.notes} />
             <AttributionChip entry={s} />
             {onShare && access.canKeep && !access.closed && (
               <ShareRowButton label="shed" onShare={() => onShare(s.id)} />
@@ -2563,6 +2574,29 @@ function ShedList({
 // ---------------------------------------------------------------------------
 // Shared primitives
 // ---------------------------------------------------------------------------
+
+/** A log row's note, cut off at three lines with "More" to read the rest.
+ *  Blank = an empty spacer, so the row's other cells keep their place. */
+function RowNote({ notes }: { notes: string | null | undefined }) {
+  const [open, setOpen] = useState(false)
+  const text = rowNote(notes)
+  if (!text) return <span className="flex-1 min-w-0" />
+  return (
+    <span className="flex-1 min-w-0 text-neutral-400 text-xs">
+      <span className={`block whitespace-pre-line break-words ${open ? '' : 'line-clamp-3'}`}>{text}</span>
+      {isLongNote(text) && (
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="font-semibold text-herp-lime hover:underline"
+        >
+          {open ? 'Less' : 'More'}
+        </button>
+      )}
+    </span>
+  )
+}
 
 function Section({
   title,

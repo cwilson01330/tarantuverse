@@ -514,6 +514,24 @@ export function AnimalDetailScreen() {
           />
         ) : null}
 
+        {/* The animal's own notes, open and directly above the history.
+            Keepers get an Edit button; nothing renders when there are none. */}
+        {animal.notes?.trim() ? (
+          <Section title="Notes">
+            <Text style={[TYPE.body, { color: colors.textSecondary }]}>{animal.notes}</Text>
+            {canKeep && !closed ? (
+              <TouchableOpacity
+                onPress={() => router.push(`/reptile/edit/${animal.id}` as never)}
+                accessibilityRole="button"
+                accessibilityLabel="Edit notes"
+                style={{ minHeight: 44, justifyContent: 'center', alignSelf: 'flex-start' }}
+              >
+                <Text style={[TYPE.bodyStrong, { color: colors.accent }]}>Edit</Text>
+              </TouchableOpacity>
+            ) : null}
+          </Section>
+        ) : null}
+
         {/* One merged history replaces the three identically-shaped lists
             (Recent weigh-ins / Recent feedings / Recent sheds) that each
             sorted independently. Client-side merge — no new endpoints. */}

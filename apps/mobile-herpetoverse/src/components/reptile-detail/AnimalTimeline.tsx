@@ -39,6 +39,7 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
 import type { FeedingLog, ShedLog, WeightLog } from '../../lib/animals';
 import { attribution } from '../../lib/co-keepers';
+import { NOTE_CLAMP_LINES, isLongNote, rowNote } from '../../lib/log-notes';
 import type { OutboxEntry } from '../../lib/offline/outbox';
 import { WAITING_TO_SEND, entryTime, pendingFeedingLabel, pendingFeedingsFor } from '../../lib/offline/pending';
 
@@ -64,6 +65,8 @@ interface TimelineEntry {
   trailingTone?: 'success' | 'danger' | 'muted';
   /** Saved on this phone, not sent yet (offline outbox): shown first, never editable. */
   pending?: boolean;
+  /** The keeper's own note on this entry (trimmed); absent when blank. */
+  note?: string;
 }
 
 /**
@@ -182,6 +185,7 @@ export function AnimalTimeline({
         canChange: canChange(f),
         trailing: f.accepted ? undefined : 'Refused',
         trailingTone: f.accepted ? undefined : 'danger',
+        note: rowNote(f.notes),
       });
     }
 
@@ -216,6 +220,7 @@ export function AnimalTimeline({
         trailingTone: delta == null || delta === 0 ? 'muted' : delta > 0 ? 'success' : 'danger',
         attribution: attribution(w),
         canChange: canChange(w),
+        note: rowNote(w.notes),
       });
     });
 
@@ -231,6 +236,7 @@ export function AnimalTimeline({
         trailingTone: s.has_retained_shed ? 'danger' : undefined,
         attribution: attribution(s),
         canChange: canChange(s),
+        note: rowNote(s.notes),
       });
     }
 
@@ -259,6 +265,7 @@ export function AnimalTimeline({
             trailing: WAITING_TO_SEND,
             trailingTone: 'muted' as const,
             pending: true,
+            note: rowNote(typeof e.variables.body.notes === 'string' ? e.variables.body.notes : undefined),
           };
         })
       : [];
@@ -364,6 +371,7 @@ export function AnimalTimeline({
                 {!e.hasTime ? ' · No time recorded' : ''}
                 {e.attribution ? ` · ${e.attribution}` : ''}
               </Text>
+              {e.note ? <RowNote text={e.note} /> : null}
             </View>
 
             {e.trailing && (
@@ -401,6 +409,33 @@ export function AnimalTimeline({
           </Text>
         </TouchableOpacity>
       )}
+    </View>
+  );
+}
+
+/** The keeper's note, cut off at three lines with "More" to read the rest.
+ *  Its own touch target, so it does not open the row's edit form. */
+function RowNote({ text }: { text: string }) {
+  const { colors } = useTheme();
+  const [open, setOpen] = useState(false);
+  return (
+    <View>
+      <Text
+        style={[styles.rowNote, { color: colors.textSecondary }]}
+        numberOfLines={open ? undefined : NOTE_CLAMP_LINES}
+      >
+        {text}
+      </Text>
+      {isLongNote(text) ? (
+        <TouchableOpacity
+          onPress={() => setOpen((v) => !v)}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 12 }}
+          accessibilityRole="button"
+          accessibilityLabel={open ? 'Show less of this note' : 'Show the whole note'}
+        >
+          <Text style={[styles.rowNoteMore, { color: colors.accent }]}>{open ? 'Less' : 'More'}</Text>
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 }
@@ -482,6 +517,8 @@ const styles = StyleSheet.create({
   rowText: { flex: 1, minWidth: 0 },
   rowTitle: { fontSize: 13.5, fontWeight: '600' },
   rowDate: { fontSize: 11.5, marginTop: 1 },
+  rowNote: { fontSize: 12, marginTop: 2 },
+  rowNoteMore: { fontSize: 12, fontWeight: '600', marginTop: 2 },
   rowTrailing: { fontSize: 13, fontWeight: '700' },
   shareBtn: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
 

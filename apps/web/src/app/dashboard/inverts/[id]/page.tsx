@@ -54,6 +54,7 @@ import PhotoTimeline from '@/components/PhotoTimeline'
 import { useUnits } from '@/components/UnitsProvider'
 import { formatLengthMm, formatTempRange } from '@/lib/units'
 import { ROLE_LABEL, attribution, can, useCollectionRole, type CollectionRole } from '@/lib/coKeepers'
+import { isLongSubtitle, logSubtitle } from '@/lib/logNotes'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -1061,6 +1062,13 @@ export default function InvertDetailPage() {
                 transferred animals too — it is history. */}
             {canKeep && <CostOfKeepingCard kind="invert" id={invert.id} ownerId={invert.user_id} />}
 
+            {/* The animal's own notes sit directly above the logs. */}
+            {invert.notes?.trim() && (
+              <Section title="Notes">
+                <p className="text-sm text-theme-secondary whitespace-pre-line">{invert.notes}</p>
+              </Section>
+            )}
+
             {/* Logs */}
             <LogSection
               title="Feedings"
@@ -1073,7 +1081,7 @@ export default function InvertDetailPage() {
                 key: x.id,
                 left: `${[x.food_size, countsPrey(invert.taxon) ? preyLabel(x.food_type ?? null, x.quantity) : x.food_type].filter(Boolean).join(' ') || 'Feeding'} · ${x.accepted ? 'Accepted' : 'Refused'}`,
                 right: formatLocalDate(x.fed_at),
-                sub: attribution(x),
+                sub: logSubtitle(x.notes, attribution(x)),
                 onEdit: canChange(x) ? () => router.push(`/dashboard/inverts/${id}/add-feeding?${qp({ logId: x.id, fed_at: x.fed_at, food_type: x.food_type, accepted: x.accepted, notes: x.notes, quantity: x.quantity })}`) : undefined,
                 onDelete: canChange(x) ? () => deleteLog(`feedings/${x.id}`, 'feeding', ['feedings', 'stats', 'invert']) : undefined,
               }))}
@@ -1096,7 +1104,7 @@ export default function InvertDetailPage() {
               state={logState.molts}
               onRetry={fetchAll}
               rows={molts.map((x) => ({
-                key: x.id, left: 'Molt', right: formatLocalDate(x.molted_at), sub: attribution(x),
+                key: x.id, left: 'Molt', right: formatLocalDate(x.molted_at), sub: logSubtitle(x.notes, attribution(x)),
                 onEdit: canChange(x) ? () => router.push(`/dashboard/inverts/${id}/add-molt?${qp({ logId: x.id, molted_at: x.molted_at, notes: x.notes })}`) : undefined,
                 onDelete: canChange(x) ? () => deleteLog(`molts/${x.id}`, 'molt', ['molts', 'growth', 'invert']) : undefined,
                 onShare: canKeep ? () => setShareMolt(x.id) : undefined,
@@ -1335,7 +1343,7 @@ export default function InvertDetailPage() {
                 key: x.id,
                 left: CARE_LOG_LABELS[x.log_type] ?? 'Watered',
                 right: formatLocalDate(x.logged_at),
-                sub: attribution(x),
+                sub: logSubtitle(x.notes, attribution(x)),
                 onEdit: canChange(x) ? () => router.push(`/dashboard/inverts/${id}/add-care-log?${qp({ logId: x.id, log_type: x.log_type, logged_at: x.logged_at, notes: x.notes })}`) : undefined,
                 onDelete: canChange(x) ? () => deleteLog(`care-logs/${x.id}`, 'water log', ['care']) : undefined,
               }))}
@@ -1349,7 +1357,7 @@ export default function InvertDetailPage() {
               state={logState.substrate}
               onRetry={fetchAll}
               rows={substrate.map((x) => ({
-                key: x.id, left: x.substrate_type || 'Substrate change', right: formatLocalDate(x.changed_at), sub: attribution(x),
+                key: x.id, left: x.substrate_type || 'Substrate change', right: formatLocalDate(x.changed_at), sub: logSubtitle(x.notes, attribution(x)),
                 onEdit: canChange(x) ? () => router.push(`/dashboard/inverts/${id}/add-substrate-change?${qp({ logId: x.id, changed_at: x.changed_at, substrate_type: x.substrate_type, substrate_depth: x.substrate_depth, reason: x.reason, notes: x.notes })}`) : undefined,
                 onDelete: canChange(x) ? () => deleteLog(`substrate-changes/${x.id}`, 'substrate change', ['substrate', 'invert']) : undefined,
               }))}
@@ -1399,11 +1407,6 @@ export default function InvertDetailPage() {
               )}
             </Section>
 
-            {invert.notes && (
-              <Section title="Notes">
-                <p className="text-sm text-theme-secondary whitespace-pre-line">{invert.notes}</p>
-              </Section>
-            )}
           </>
         )}
       </div>
@@ -1818,6 +1821,27 @@ function Fact({ label, value }: { label: string; value?: string | null }) {
   )
 }
 
+/** A log row's second line: the keeper's note cut off at three lines, with "More". */
+function RowSub({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const long = isLongSubtitle(text)
+  return (
+    <>
+      <span className={`block whitespace-pre-line text-xs text-theme-tertiary ${open ? '' : 'line-clamp-3'}`}>{text}</span>
+      {long && (
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="text-xs font-semibold text-primary-600 dark:text-primary-400 hover:underline"
+        >
+          {open ? 'Less' : 'More'}
+        </button>
+      )}
+    </>
+  )
+}
+
 /** How many entries a log list shows before "Show all (N)". */
 const LOG_PREVIEW = 8
 
@@ -1883,7 +1907,7 @@ function LogSection({
           <div key={r.key} className="group flex items-center gap-3 py-1.5 border-b border-theme last:border-0">
             <span className="flex-1 text-sm text-theme-primary">
               {r.left}
-              {r.sub && <span className="block text-xs text-theme-tertiary">{r.sub}</span>}
+              {r.sub && <RowSub text={r.sub} />}
             </span>
             <span className="text-sm text-theme-tertiary">{r.right}</span>
             {r.onShare && (
