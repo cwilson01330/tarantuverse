@@ -50,6 +50,9 @@ import {
   updateWeightLog,
   WEIGHT_CONTEXT_LABELS,
 } from '../lib/animals';
+import { notifyQueued } from '../lib/offline/logs';
+import { useAttemptIds } from '../lib/offline/attempts';
+import { showReminderToast } from '../components/ReminderToast';
 
 const CONTEXT_OPTIONS = (
   Object.keys(WEIGHT_CONTEXT_LABELS) as WeightContext[]
@@ -82,6 +85,9 @@ export function LogWeightScreen() {
   const [deleting, setDeleting] = useState(false);
   const [loading, setLoading] = useState(isEdit);
   const [error, setError] = useState<string | null>(null);
+  // One client_id for this form: a second press of Save, or a retry after an
+  // error, can only ever leave one weigh-in (offline outbox, double-tap fix).
+  const saveAttempts = useAttemptIds(Infinity);
 
   // Edit mode — pre-fill from existing weight log.
   useEffect(() => {
@@ -136,10 +142,16 @@ export function LogWeightScreen() {
       if (isEdit && weightId) {
         await updateWeightLog(weightId as string, payload);
       } else {
-        await createWeightLog(id as string, payload);
+        const res = await createWeightLog(id as string, payload, {
+          clientId: saveAttempts.idFor('form'),
+        });
+        saveAttempts.settle('form');
+        // Kept on this phone: say so; it sends when the connection is back.
+        notifyQueued(res, showReminderToast);
       }
       router.back();
     } catch (err) {
+      if (!isEdit) saveAttempts.settle('form');
       setError(extractErrorMessage(err, 'Could not save weight.'));
       setSubmitting(false);
     }

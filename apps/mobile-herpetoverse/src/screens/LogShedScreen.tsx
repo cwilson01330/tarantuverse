@@ -48,6 +48,10 @@ import {
   updateShed,
 } from '../lib/animals';
 import { maybeRequestReview, noteReviewBlockingError } from '../lib/reviewPrompt';
+import { notifyQueued } from '../lib/offline/logs';
+import { shedReviewPrompt } from '../lib/offline/pending';
+import { useAttemptIds } from '../lib/offline/attempts';
+import { showReminderToast } from '../components/ReminderToast';
 
 const COMPLETE_OPTIONS = [
   { value: 'yes' as const, label: 'One piece' },
@@ -87,6 +91,9 @@ export function LogShedScreen() {
   const [deleting, setDeleting] = useState(false);
   const [loading, setLoading] = useState(isEdit);
   const [error, setError] = useState<string | null>(null);
+  // One client_id for this form: a second press of Save, or a retry after an
+  // error, can only ever leave one shed (offline outbox, double-tap fix).
+  const saveAttempts = useAttemptIds(Infinity);
 
   // Edit mode — pre-fill from existing shed.
   useEffect(() => {
@@ -136,15 +143,24 @@ export function LogShedScreen() {
 
     setSubmitting(true);
     try {
+      let queued = false;
       if (isEdit && shedId) {
         await updateShed(shedId as string, payload);
       } else {
-        await createShed(id as string, payload);
+        const res = await createShed(id as string, payload, {
+          clientId: saveAttempts.idFor('form'),
+        });
+        saveAttempts.settle('form');
+        queued = res.queued;
+        // Kept on this phone: say so; it sends when the connection is back.
+        notifyQueued(res, showReminderToast);
       }
       router.back();
-      // Success moment: a NEW shed logged (not an edit). Gated inside.
-      if (!isEdit) void maybeRequestReview('shed_logged');
+      // Success moment: a NEW shed saved on the server (not an edit, and not
+      // one only kept on this phone). Gated inside.
+      if (shedReviewPrompt({ isEdit, queued })) void maybeRequestReview('shed_logged');
     } catch (err) {
+      if (!isEdit) saveAttempts.settle('form');
       noteReviewBlockingError();
       setError(extractErrorMessage(err, 'Could not save shed.'));
       setSubmitting(false);

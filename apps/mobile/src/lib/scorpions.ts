@@ -463,6 +463,7 @@ export async function listScorpionMolts(
   return data;
 }
 
+// Legacy helper with no caller: posts directly. Must go through queueLog (offline/logs.ts) if it ever gets a caller.
 export async function createScorpionMolt(
   scorpionId: string,
   payload: ScorpionMoltCreate,

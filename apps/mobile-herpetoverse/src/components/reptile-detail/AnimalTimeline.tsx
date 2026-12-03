@@ -41,7 +41,7 @@ import type { FeedingLog, ShedLog, WeightLog } from '../../lib/animals';
 import { attribution } from '../../lib/co-keepers';
 import { NOTE_CLAMP_LINES, isLongNote, rowNote } from '../../lib/log-notes';
 import type { OutboxEntry } from '../../lib/offline/outbox';
-import { WAITING_TO_SEND, entryTime, pendingFeedingLabel, pendingFeedingsFor } from '../../lib/offline/pending';
+import { waitingRowsFor } from '../../lib/offline/pending';
 
 export type TimelineKind = 'feeding' | 'weight' | 'shed';
 
@@ -162,7 +162,8 @@ export function AnimalTimeline({
   /** Co-keepers: rows the viewer can't change read as plain history. Defaults to all. */
   canChange?: (entry: { logged_by_user_id?: string | null }) => boolean;
   /** With `pending`: this animal's entries waiting to send (offline outbox)
-   *  are listed first as "Fed · waiting to send" / "Refused · waiting to send". */
+   *  are listed first: "Fed · waiting to send" / "Refused · waiting to send",
+   *  and sheds and weigh-ins marked "Waiting to send". */
   animalId?: string;
   pending?: OutboxEntry[];
 }) {
@@ -248,26 +249,25 @@ export function AnimalTimeline({
       return new Date(b.at).getTime() - new Date(a.at).getTime();
     });
 
-    // Entries saved on this phone and not sent yet go first, newest first:
-    // they are the ones the keeper is waiting on. Never editable (they have
-    // no server row yet); the server's copy replaces them once sent.
+    // Entries saved on this phone and not sent yet (feedings, sheds,
+    // weigh-ins) go first, newest first: they are the ones the keeper is
+    // waiting on. Never editable or shareable (they have no server row yet);
+    // the server's copy replaces them once sent. A waiting weigh-in carries
+    // no change against the last one: the server works that out.
     const waiting: TimelineEntry[] = animalId
-      ? pendingFeedingsFor(animalId, pending).map((e) => {
-          const at = entryTime(e);
-          return {
-            id: `pending:${e.id}`,
-            kind: 'feeding' as const,
-            at,
-            day: localDay(at),
-            hasTime: hasTimeComponent(at),
-            title: pendingFeedingLabel(e),
-            canChange: false,
-            trailing: WAITING_TO_SEND,
-            trailingTone: 'muted' as const,
-            pending: true,
-            note: rowNote(typeof e.variables.body.notes === 'string' ? e.variables.body.notes : undefined),
-          };
-        })
+      ? waitingRowsFor(animalId, pending).map((w) => ({
+          id: `pending:${w.id}`,
+          kind: w.kind,
+          at: w.at,
+          day: localDay(w.at),
+          hasTime: hasTimeComponent(w.at),
+          title: w.title,
+          canChange: false,
+          trailing: w.trailing,
+          trailingTone: 'muted' as const,
+          pending: true,
+          note: w.note,
+        }))
       : [];
 
     return [...waiting, ...out];

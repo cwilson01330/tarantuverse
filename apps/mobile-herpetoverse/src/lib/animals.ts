@@ -611,15 +611,27 @@ export interface CreateWeightLogPayload {
   notes?: string | null;
 }
 
+/**
+ * Log a weigh-in. Goes through the offline outbox like createFeeding: online it
+ * is today's POST plus a client_id and returns the row (`queued: false`);
+ * offline it is kept on this phone and sent later (`queued: true`, no row -
+ * the caller shows the "Saved on this phone" toast). The body carries its own
+ * `weighed_at`, so a late send keeps the day the keeper typed. The weight
+ * trend is worked out by the server once it arrives, never on the phone.
+ */
 export async function createWeightLog(
   animalId: string,
   payload: CreateWeightLogPayload,
-): Promise<WeightLog> {
-  const { data } = await apiClient.post<WeightLog>(
+  opts?: { clientId?: string },
+): Promise<{ queued: boolean; log: WeightLog | null }> {
+  const res = await queueLog(
+    'weight',
+    animalId,
     `/animals/${encodeURIComponent(animalId)}/weight-logs`,
     payload,
+    opts,
   );
-  return data;
+  return { queued: res.queued, log: res.queued ? null : (res.result as WeightLog) };
 }
 
 export async function getWeightLog(id: string): Promise<WeightLog> {
@@ -717,15 +729,24 @@ export interface CreateShedPayload {
   notes?: string | null;
 }
 
+/**
+ * Log a shed, through the offline outbox the same way as createWeightLog. The
+ * body carries its own `shed_at`. Shed photos are never queued (the shed form
+ * has no photo step; photos stay online-only).
+ */
 export async function createShed(
   animalId: string,
   payload: CreateShedPayload,
-): Promise<ShedLog> {
-  const { data } = await apiClient.post<ShedLog>(
+  opts?: { clientId?: string },
+): Promise<{ queued: boolean; log: ShedLog | null }> {
+  const res = await queueLog(
+    'shed',
+    animalId,
     `/animals/${encodeURIComponent(animalId)}/sheds`,
     payload,
+    opts,
   );
-  return data;
+  return { queued: res.queued, log: res.queued ? null : (res.result as ShedLog) };
 }
 
 export async function getShed(id: string): Promise<ShedLog> {

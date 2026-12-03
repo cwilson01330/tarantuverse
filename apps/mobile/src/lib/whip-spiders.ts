@@ -396,6 +396,7 @@ export async function listWhipSpiderMolts(
   return data;
 }
 
+// Legacy helper with no caller: posts directly. Must go through queueLog (offline/logs.ts) if it ever gets a caller.
 export async function createWhipSpiderMolt(
   whipSpiderId: string,
   payload: WhipSpiderMoltCreate,

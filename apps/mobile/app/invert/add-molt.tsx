@@ -24,6 +24,14 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MoltPhotoPrompt } from '../../src/components/MoltPhotoPrompt';
 import { MOLT_PHOTO_PROMPT_KEY, offerMoltPhoto } from '../../src/lib/everyday-logging';
 import { readMoltPhotoDismissed, rememberMoltPhotoChoice } from '../../src/lib/everyday-logging-ui';
+import { NotSavedError } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { QUEUED_TOAST, afterMoltSave, diedOfferPromised } from '../../src/lib/offline/pending';
+import { NOT_AVAILABLE_OFFLINE } from '../../src/lib/offline/copy';
+import { isOfflineError } from '../../src/lib/offline/detect';
+import { cacheAtOf } from '../../src/lib/offline/state';
+import { showReminderToast } from '../../src/components/ReminderToast';
+import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 
 /** successful / stuck / lost_limb / fatal — the backend vocabulary. Finer
  *  gradations would be guesses about a process the keeper mostly didn't watch. */
@@ -86,8 +94,20 @@ export default function AddInvertMoltScreen() {
   const [photoPrompt, setPhotoPrompt] = useState<{ next: () => void } | null>(null);
   const pause = usePostMoltPause();
   const loadPause = pause.load;
+  // One client_id for this form: a second press of Save, or a retry after an
+  // error, can only ever leave one molt (offline outbox, double-tap fix).
+  const attempts = useAttemptIds(Infinity);
 
-  useEffect(() => { if (id) getInvert(id).then((i) => { setTaxon(i.taxon); setAnimal(i); }).catch(() => {}); }, [id]);
+  /** Offline and this animal was never opened on this phone: the form can't know its taxon. */
+  const [offlineMiss, setOfflineMiss] = useState(false);
+  const loadAnimal = React.useCallback(() => {
+    if (!id) return;
+    setOfflineMiss(false);
+    getInvert(id)
+      .then((i) => { setTaxon(i.taxon); setAnimal(i); })
+      .catch((err) => { if (isOfflineError(err)) setOfflineMiss(true); });
+  }, [id]);
+  useEffect(() => { loadAnimal(); }, [loadAnimal]);
 
   // Edit mode: prefill measurements from the existing log (params only
   // carry date + notes).
@@ -117,7 +137,7 @@ export default function AddInvertMoltScreen() {
   };
 
   const handleSave = async () => {
-    if (!id || !taxon) return;
+    if (!id || !taxon || saving) return;
     try {
       setSaving(true);
       const combined = [moltNum ? `Molt #${moltNum}` : null, notes.trim() || null].filter(Boolean).join('\n\n') || null;
@@ -142,7 +162,25 @@ export default function AddInvertMoltScreen() {
       if (isEdit && logId) {
         await updateInvertMolt(logId, payload);
       } else {
-        created = await createInvertMolt(taxon, id, payload);
+        const res = await createInvertMolt(taxon, id, payload, { clientId: attempts.idFor('form') });
+        attempts.settle('form');
+        // The helper decides which follow-ups run; queued = none of them.
+        // The photo-offer rule is only read when queued (online reads it below, as before).
+        const closed = !!(animal?.died_at || animal?.transferred_out_at);
+        const photoWouldBeOffered = !!res.queued && outcome !== 'fatal' && can(role, 'keeper')
+          && offerMoltPhoto(taxon, closed, await readMoltPhotoDismissed(AsyncStorage, MOLT_PHOTO_PROMPT_KEY));
+        const next = afterMoltSave(!!res.queued, photoWouldBeOffered);
+        if (!Object.values(next.prompts).some(Boolean)) {
+          // Kept on this phone, sent when the connection is back. No photo,
+          // share card, mark-as-died offer or review prompt follows.
+          showReminderToast(
+            QUEUED_TOAST,
+            next.photoUnavailable ? { icon: 'camera-off', text: NOT_AVAILABLE_OFFLINE, iconLabel: 'Photo' } : undefined,
+          );
+          router.back();
+          return;
+        }
+        created = res.log;
       }
       // Handoff §14.9: offer the path AFTER the molt saves — never before,
       // never automatically. A fatal outcome still doesn't set died_at
@@ -199,11 +237,25 @@ export default function AddInvertMoltScreen() {
       }
       router.back();
       if (!isEdit && created && outcome !== 'fatal') maybeRequestReview('molt_logged');
-    } catch (err) { Alert.alert('Could not save', err instanceof Error ? err.message : 'Something went wrong.'); }
+    } catch (err) {
+      if (!isEdit) attempts.settle('form');
+      Alert.alert(
+        err instanceof NotSavedError ? 'Not saved' : 'Could not save',
+        err instanceof Error ? err.message : 'Something went wrong.',
+      );
+    }
     finally { setSaving(false); }
   };
 
   const styles = makeStyles(colors);
+  if (offlineMiss && !taxon) {
+    return (
+      <View style={styles.flex}>
+        <AppHeader title={isEdit ? 'Edit molt' : 'Log molt'} leftAction={<TouchableOpacity onPress={() => router.back()}><MaterialCommunityIcons name="chevron-left" size={28} color={iconColor} /></TouchableOpacity>} />
+        <NotAvailableOffline onRetry={loadAnimal} onBack={router.canGoBack() ? () => router.back() : undefined} />
+      </View>
+    );
+  }
   return (
     <View style={styles.flex}>
       <AppHeader title={isEdit ? 'Edit molt' : 'Log molt'} leftAction={<TouchableOpacity onPress={() => router.back()}><MaterialCommunityIcons name="chevron-left" size={28} color={iconColor} /></TouchableOpacity>} />
@@ -328,7 +380,7 @@ export default function AddInvertMoltScreen() {
                deciding something that grave on the keeper's behalf. */
             <Text style={{ color: colors.textTertiary, fontSize: 12, marginBottom: 16 }}>
               Saving this won&apos;t mark the animal as died.
-              {!isEdit && can(role, 'keeper') ? ' After it saves you\u2019ll be offered that step, if you want it.' : ''}
+              {diedOfferPromised({ isEdit, keeper: can(role, 'keeper'), offline: cacheAtOf(animal) !== null || offlineMiss }) ? ' After it saves you\u2019ll be offered that step, if you want it.' : ''}
             </Text>
           )}
           {/* The ultimate molt (ult_20260911).

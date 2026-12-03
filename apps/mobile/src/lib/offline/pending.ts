@@ -6,8 +6,12 @@
  * that animal's due / overdue badge and reads "Fed · waiting to send"; a
  * waiting refusal reads "Refused · waiting to send" and changes nothing else.
  * Everything is recalculated by the server once the entry is sent.
+ *
+ * A waiting molt (Task 9) is a plain history row: "Molted", "Waiting to send",
+ * its note. No instar count, premolt or growth is worked out on the phone.
  */
 import type { OutboxEntry, RejectedEntry } from './outbox';
+import { pendingNote } from '../log-notes';
 
 export const WAITING_TO_SEND = 'Waiting to send';
 export const FED_WAITING = 'Fed · waiting to send';
@@ -76,4 +80,74 @@ export function describeEntry(e: OutboxEntry | RejectedEntry, animalName?: strin
       : 'Entry';
   const day = new Date(entryTime(e)).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
   return [animalName || null, `${what} · ${day}`].filter(Boolean).join(' · ');
+}
+
+export function isMoltEntry(e: Pick<OutboxEntry, 'mutationKey'>): boolean {
+  return e.mutationKey[0] === 'molt';
+}
+
+/** Title of a waiting molt row: the same word the server's molt rows use. */
+export const MOLT_ROW_TITLE = 'Molted';
+
+/** One waiting entry as a history row on the animal's detail screen. */
+export type WaitingRow = {
+  id: string;
+  kind: 'feeding' | 'molt';
+  /** When it happened, as the keeper logged it. */
+  at: string;
+  title: string;
+  trailing: typeof WAITING_TO_SEND;
+  /** The queued note, trimmed; undefined when blank. */
+  note: string | undefined;
+};
+
+/**
+ * This animal's waiting feedings and molts as history rows, newest logged
+ * first. Never editable (there is no server row yet); the server's copy
+ * replaces them once sent.
+ */
+export function waitingRowsFor(animalId: string, pending: readonly OutboxEntry[]): WaitingRow[] {
+  return pending
+    .filter((e) => e.animalId === animalId && (isFeedingEntry(e) || isMoltEntry(e)))
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((e) => ({
+      id: e.id,
+      kind: isMoltEntry(e) ? ('molt' as const) : ('feeding' as const),
+      at: entryTime(e),
+      title: isMoltEntry(e) ? MOLT_ROW_TITLE : pendingFeedingLabel(e),
+      trailing: WAITING_TO_SEND,
+      note: pendingNote(e.variables.body),
+    }));
+}
+
+/**
+ * What a molt form does once Save has answered; the screen branches on this.
+ * Online (`queued` false): every after-save step stays on (each is still gated
+ * by its own rule on the screen). Queued: none of them - each needs the server
+ * (a photo upload, a molt id, the died route) or celebrates a save that hasn't
+ * happened yet. The keeper gets the "Saved on this phone" toast, plus
+ * "Not available offline" for the photo when the photo step would have been
+ * offered. Photos are never queued.
+ */
+export function afterMoltSave(
+  queued: boolean,
+  photoWouldBeOffered: boolean,
+): {
+  prompts: { photo: boolean; card: boolean; died: boolean; review: boolean };
+  photoUnavailable: boolean;
+} {
+  const on = !queued;
+  return {
+    prompts: { photo: on, card: on, died: on, review: on },
+    photoUnavailable: queued && photoWouldBeOffered,
+  };
+}
+
+/**
+ * Whether the "Died in molt" note may say the keeper will be offered the
+ * mark-as-died step after saving. Not when the molt would only be queued.
+ */
+export function diedOfferPromised(o: { isEdit: boolean; keeper: boolean; offline: boolean }): boolean {
+  return !o.isEdit && o.keeper && !o.offline;
 }

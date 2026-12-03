@@ -19,7 +19,7 @@ import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
 import { useAttemptIds } from '../../src/lib/offline/attempts';
 import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
 import {
-  FED_WAITING, QUEUED_TOAST, WAITING_TO_SEND, entryTime, isFedWhilePending, pendingFeedingLabel, pendingFeedingsFor,
+  FED_WAITING, QUEUED_TOAST, isFedWhilePending, waitingRowsFor,
 } from '../../src/lib/offline/pending';
 import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
 import { showReminderToast } from '../../src/components/ReminderToast';
@@ -80,7 +80,7 @@ import { useAuth } from '../../src/contexts/AuthContext';
 import { formatLengthMm, formatTempRange, stripUnit } from '../../src/lib/units';
 import { feedingStatusText } from '../../src/lib/first-feeding';
 import { pauseLabel } from '../../src/lib/post-molt';
-import { NOTE_CLAMP_LINES, isLongSubtitle, logSubtitle, pendingNote } from '../../src/lib/log-notes';
+import { NOTE_CLAMP_LINES, isLongSubtitle, logSubtitle } from '../../src/lib/log-notes';
 import { ROLE_HELP, ROLE_LABEL, attribution, can, canChangeEntry, useCollectionRole } from '../../src/lib/co-keepers';
 
 function InvertDetailScreen() {
@@ -717,16 +717,18 @@ function InvertDetailScreen() {
   // hard-capped each at 5 entries with no way to see more — a year of feedings
   // was simply unreachable on this screen.
   const timeline: TimelineEntry[] = [
-    // Logged on this phone while offline, not sent yet: plain rows, no edit
-    // or delete (there is nothing on the server to change yet).
-    ...(id ? pendingFeedingsFor(id, pendingLogs) : []).map((e): TimelineEntry => ({
-      id: `p-${e.id}`,
-      kind: 'feeding',
-      at: entryTime(e),
-      title: pendingFeedingLabel(e),
-      trailing: WAITING_TO_SEND,
+    // Logged on this phone while offline, not sent yet (feedings and molts):
+    // plain rows, no edit or delete (there is nothing on the server to change
+    // yet). A waiting molt moves no instar count or premolt card; the server
+    // works those out once it arrives and outbox:sent refetches this screen.
+    ...(id ? waitingRowsFor(id, pendingLogs) : []).map((w): TimelineEntry => ({
+      id: `p-${w.id}`,
+      kind: w.kind,
+      at: w.at,
+      title: w.title,
+      trailing: w.trailing,
       trailingTone: 'muted',
-      subtitle: pendingNote(e.variables.body),
+      subtitle: w.note,
       canChange: false,
       onEdit: () => undefined,
       onDelete: () => undefined,

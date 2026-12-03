@@ -19,6 +19,10 @@ import { AppHeader } from '../../src/components/AppHeader';
 import { useUnitField } from '../../src/hooks/useUnitField';
 import { PostMoltPauseLine, usePostMoltPause } from '../../src/components/PostMoltPauseLine';
 import { toISODateLocal } from '../../src/utils/date';
+import { createTarantulaMolt } from '../../src/lib/inverts';
+import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
+import { useAttemptIds } from '../../src/lib/offline/attempts';
+import { showReminderToast } from '../../src/components/ReminderToast';
 
 const MOLT_OUTCOMES = [
   { value: 'successful', label: 'Went fine', color: (c: any) => c.success ?? '#22c55e' },
@@ -54,6 +58,9 @@ export default function AddMoltScreen() {
   const [complication, setComplication] = useState('');
   const [saving, setSaving] = useState(false);
   const pause = usePostMoltPause();
+  // One client_id for this form: a second press of Save, or a retry after an
+  // error, can only ever leave one molt (offline outbox, double-tap fix).
+  const attempts = useAttemptIds(Infinity);
 
   useEffect(() => {
     if (isEdit && moltId) loadExistingMolt(moltId as string);
@@ -82,6 +89,7 @@ export default function AddMoltScreen() {
   };
 
   const handleSave = async () => {
+    if (saving) return;
     setSaving(true);
     try {
       const payload = {
@@ -101,13 +109,18 @@ export default function AddMoltScreen() {
         await apiClient.put(`/molts/${moltId}`, payload);
         Alert.alert('Saved', 'Molt log updated');
       } else {
-        await apiClient.post(`/tarantulas/${id}/molts`, payload);
-        Alert.alert('Success', 'Molt log added successfully');
+        // This form has no photo step, so a molt kept on the phone just says so.
+        const res = await createTarantulaMolt(id as string, payload, { clientId: attempts.idFor('form') });
+        attempts.settle('form');
+        if (res.queued) notifyQueued(res, showReminderToast);
+        else Alert.alert('Success', 'Molt log added successfully');
       }
       router.back();
     } catch (error: any) {
+      if (!isEdit) attempts.settle('form');
       console.error('Failed to save molt log:', error);
-      Alert.alert('Error', isEdit ? "Couldn't save changes" : 'Failed to save molt log');
+      if (error instanceof NotSavedError) Alert.alert('Not saved', error.message);
+      else Alert.alert('Error', isEdit ? "Couldn't save changes" : 'Failed to save molt log');
     } finally {
       setSaving(false);
     }

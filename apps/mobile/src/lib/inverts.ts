@@ -725,9 +725,35 @@ export async function listInvertMolts(_taxon: InvertTaxon, id: string): Promise<
   const { data } = await apiClient.get<InvertMoltLog[]>(`/inverts/${id}/molts`);
   return data;
 }
-export async function createInvertMolt(_taxon: InvertTaxon, id: string, payload: { molted_at: string; notes?: string | null } & InvertMoltMeasurements): Promise<InvertMoltLog> {
-  const { data } = await apiClient.post<InvertMoltLog>(`/inverts/${id}/molts`, payload);
-  return data;
+/**
+ * Log a molt. Goes through the offline outbox like createInvertFeeding:
+ * online it is today's POST plus a client_id and returns the saved row
+ * (`queued: false`); offline the molt is kept on this phone and sent later
+ * (`queued: true`, no row yet). The body carries its own `molted_at`, so a
+ * late send keeps the day the keeper picked. Instar count, premolt and growth
+ * are worked out by the server once it arrives, never on the phone.
+ */
+export async function createInvertMolt(
+  _taxon: InvertTaxon,
+  id: string,
+  payload: { molted_at: string; notes?: string | null } & InvertMoltMeasurements,
+  opts?: { clientId?: string },
+): Promise<{ queued: boolean; log: InvertMoltLog | null }> {
+  const res = await queueLog('molt', id, `/inverts/${id}/molts`, payload, opts);
+  return { queued: res.queued, log: res.queued ? null : (res.result as InvertMoltLog) };
+}
+
+/**
+ * The legacy tarantula molt form's create (`POST /tarantulas/{id}/molts`),
+ * through the offline outbox the same way. Same body as before plus a client_id.
+ */
+export async function createTarantulaMolt(
+  id: string,
+  payload: { molted_at: string } & Record<string, unknown>,
+  opts?: { clientId?: string },
+): Promise<{ queued: boolean; log: { id: string } | null }> {
+  const res = await queueLog('molt', id, `/tarantulas/${id}/molts`, payload, opts);
+  return { queued: res.queued, log: res.queued ? null : (res.result as { id: string }) };
 }
 /** Growth analytics for any invert (generic endpoint — ADR-008). */
 export async function getInvertGrowth(id: string): Promise<InvertGrowthAnalytics> {

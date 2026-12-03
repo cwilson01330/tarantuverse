@@ -7,12 +7,14 @@
  * waiting refusal reads "Refused · waiting to send" and changes nothing else.
  * Everything is recalculated by the server once the entry is sent.
  *
- * Kinds: 'feeding' now; 'shed' and 'weight' come with Task 9 and are never
- * meals. A quick-feed entry has no `accepted` in its body (it is accepted by
+ * Kinds: 'feeding', 'shed' and 'weight' (Task 9). Sheds and weigh-ins are
+ * never meals; a waiting one is a plain history row ("Waiting to send", its
+ * note) and nothing is worked out from it on the phone (no weight trend). A quick-feed entry has no `accepted` in its body (it is accepted by
  * definition) and no `fed_at` (the server stamps it), so it counts as a meal
  * and its time falls back to when it was logged on the phone.
  */
 import type { OutboxEntry, RejectedEntry } from './outbox';
+import { rowNote } from '../log-notes';
 
 export const WAITING_TO_SEND = 'Waiting to send';
 export const FED_WAITING = 'Fed · waiting to send';
@@ -84,4 +86,61 @@ export function describeEntry(e: OutboxEntry | RejectedEntry, animalName?: strin
         : 'Entry';
   const day = new Date(entryTime(e)).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
   return [animalName || null, `${what} · ${day}`].filter(Boolean).join(' · ');
+}
+
+/** Title of a waiting shed row: the same words as the server's shed rows (AnimalTimeline). */
+function waitingShedTitle(b: Record<string, unknown>): string {
+  if (b.has_retained_shed === true) return 'Shed — retained pieces';
+  // The server's default for is_complete_shed is true.
+  return b.is_complete_shed === false ? 'Shed logged' : 'Shed complete';
+}
+
+/** Title of a waiting weigh-in row: the grams typed, nothing compared. */
+function waitingWeightTitle(b: Record<string, unknown>): string {
+  const g = Number(b.weight_g);
+  return Number.isFinite(g) ? `Weighed ${Math.round(g).toLocaleString()} g` : 'Weighed';
+}
+
+/** One waiting entry as a history row on the animal's detail screen. */
+export type WaitingRow = {
+  id: string;
+  kind: 'feeding' | 'shed' | 'weight';
+  /** When it happened, as the keeper logged it. */
+  at: string;
+  title: string;
+  trailing: typeof WAITING_TO_SEND;
+  /** The queued note, trimmed; undefined when blank. */
+  note: string | undefined;
+};
+
+/**
+ * This animal's waiting feedings, sheds and weigh-ins as history rows, newest
+ * logged first. Never editable (there is no server row yet); the server's copy
+ * replaces them once sent.
+ */
+export function waitingRowsFor(animalId: string, pending: readonly OutboxEntry[]): WaitingRow[] {
+  const rows: WaitingRow[] = [];
+  const mine = pending
+    .filter((e) => e.animalId === animalId)
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt);
+  for (const e of mine) {
+    const kind = e.mutationKey[0];
+    if (kind !== 'feeding' && kind !== 'shed' && kind !== 'weight') continue;
+    const b = e.variables.body;
+    rows.push({
+      id: e.id,
+      kind,
+      at: entryTime(e),
+      title: kind === 'feeding' ? pendingFeedingLabel(e) : kind === 'shed' ? waitingShedTitle(b) : waitingWeightTitle(b),
+      trailing: WAITING_TO_SEND,
+      note: rowNote(typeof b.notes === 'string' ? b.notes : undefined),
+    });
+  }
+  return rows;
+}
+
+/** Whether a saved shed may trigger the store-review prompt: a NEW shed saved on the server, not an edit and not one only queued on this phone. */
+export function shedReviewPrompt(o: { isEdit: boolean; queued: boolean }): boolean {
+  return !o.isEdit && !o.queued;
 }
