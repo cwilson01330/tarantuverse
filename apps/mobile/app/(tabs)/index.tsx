@@ -42,6 +42,7 @@ import { NotificationAskSheet, useNotificationAsk } from '../../src/components/N
 import { useFeatures } from '../../src/hooks/useFeatures';
 import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { isOfflineError } from '../../src/lib/offline/detect';
+import { createLoadGenerations, homeRefreshKind, keptOldFor, markIfCurrent, onLoggedRefreshKind } from '../../src/lib/home-refresh';
 import { OfflineBar } from '../../src/components/OfflineBar';
 import { NotAvailableOffline } from '../../src/components/NotAvailableOffline';
 import { OutboxNotice } from '../../src/components/OutboxNotice';
@@ -252,6 +253,13 @@ function DashboardHubScreen() {
   // Offline mode: the bar shows while any data on Home came from the phone's
   // copy; `offlineMiss` = the collection list failed offline with no copy.
   const offline = useScreenOffline();
+  // Read by the focus / outbox refetch, which are created once (stale closures).
+  const offlineSinceRef = useRef<number | null>(null);
+  offlineSinceRef.current = offline.offlineSince;
+  // Full-load generations: a late answer from an older load is dropped.
+  const loads = useRef(createLoadGenerations()).current;
+  // Pieces on screen from an earlier load: only those can be "old data kept".
+  const shownRef = useRef({ enclosures: false, stats: false, inverts: false, feeders: false, feedingStatus: false });
   // Offline outbox: waiting feedings on the lists, refused ones in OutboxNotice.
   const { pending: pendingLogs } = usePendingLogs();
   const feedAttempts = useAttemptIds();
@@ -288,17 +296,30 @@ function DashboardHubScreen() {
   // count read /analytics/collection; the feeding widget reads feeding-status).
   // Only when the last load is over a minute old, so tab-hopping doesn't
   // multiply requests (see CLAUDE.md "Request budget").
+  // While the offline bar shows, the return reloads EVERYTHING instead, like
+  // pull-to-refresh: the light refresh can't make every piece fresh, so a bar
+  // lit once by one dropped request used to stay all session over live data
+  // (src/lib/home-refresh.ts).
   useFocusEffect(
     useCallback(() => {
-      if (!lastLoadedAtRef.current) return; // first load is the effect above
-      if (Date.now() - lastLoadedAtRef.current < 60_000) return;
+      const kind = homeRefreshKind({
+        offlineSince: offlineSinceRef.current,
+        lastLoadedAt: lastLoadedAtRef.current, // 0 = first load is the effect above
+        now: Date.now(),
+      });
+      if (kind === 'none') return;
       lastLoadedAtRef.current = Date.now();
-      refreshWhoNeedsMe();
+      if (kind === 'full') fetchDashboardData();
+      else refreshWhoNeedsMe();
     }, []),
   );
 
   // Waiting entries were sent: the server recalculates who needs feeding.
-  useRefetchOnOutboxSent(() => refreshWhoNeedsMe());
+  useRefetchOnOutboxSent(() =>
+    homeRefreshKind({ offlineSince: offlineSinceRef.current }) === 'full'
+      ? fetchDashboardData()
+      : refreshWhoNeedsMe(),
+  );
 
   // Re-check tour state when screen regains focus (e.g. after "Replay Tutorial")
   useFocusEffect(
@@ -354,34 +375,43 @@ function DashboardHubScreen() {
       // calendar-day metrics (days_since_last_feeding). Cheap to send
       // even to endpoints that ignore it.
       const tzOffset = new Date().getTimezoneOffset();
+      const gen = loads.start();
       let invertsOfflineMiss = false;
-      // A piece failed OFFLINE with no copy: whatever it showed before stays.
+      // A piece failed OFFLINE with no copy: whatever it showed before stays
+      // (only a piece that is really on screen from an earlier load).
       let keptOld = false;
-      const keep = (e: unknown) => {
-        if (isOfflineError(e)) keptOld = true;
+      const keep = (piece: 'enclosures' | 'stats' | 'feeders') => (e: unknown) => {
+        if (keptOldFor(e, shownRef.current[piece])) keptOld = true;
         return null;
       };
       // No separate /tarantulas/ call (2026-10-20): the unified list below
       // already holds every tarantula (same ids), so the legacy list was a
       // second request for a subset of the same rows.
       const [enclosuresRes, statsRes, invertsRes, coloniesRes, feedersRes] = await Promise.all([
-        apiClient.get('/enclosures/', { params: { tz_offset_minutes: tzOffset } }).catch(keep),
+        apiClient.get('/enclosures/', { params: { tz_offset_minutes: tzOffset } }).catch(keep('enclosures')),
         // tz_offset_minutes (JS sign) makes the response's dates the keeper's
         // local days, which the Insights card's "today / 3 days ago" reads.
-        apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch(keep),
+        apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch(keep('stats')),
         // Unified inverts list = the whole cross-taxon collection
         // (tarantulas are mirrored in, plus scorpions / centipedes /
         // whip spiders). Drives the true "My Collection" total.
         apiClient.get('/inverts/').catch((e) => {
-          if (isOfflineError(e)) { invertsOfflineMiss = true; keptOld = true; }
+          if (isOfflineError(e)) {
+            invertsOfflineMiss = true;
+            if (shownRef.current.inverts) keptOld = true;
+          }
           return null;
         }),
         // Colony mode (ADR-010) — population entries for the Colonies card.
         listColonies().catch(() => [] as ColonyListItem[]),
         // Feeder stock for the stat strip. No dedicated total endpoint —
         // the handoff calls for summing the existing list client-side.
-        apiClient.get('/feeder-colonies/').catch(keep),
+        apiClient.get('/feeder-colonies/').catch(keep('feeders')),
       ]);
+      // A newer full load started meanwhile (pull-to-refresh during the
+      // mount load...): it shows its own answers; this one's are dropped so
+      // they can't redo the bar after it.
+      if (!loads.isCurrent(gen)) return;
       // Full load: the bar reflects exactly what this load showed.
       offline.reset({ keptOld });
       markCached(offline, enclosuresRes, statsRes, invertsRes, coloniesRes, feedersRes);
@@ -390,19 +420,21 @@ function DashboardHubScreen() {
       if (Array.isArray(invertsRes?.data)) {
         const ts = (invertsRes.data as any[]).filter((i) => i?.taxon === 'tarantula') as Tarantula[];
         setTarantulas(ts);
-        fetchAllPremoltPredictions(ts);
+        fetchAllPremoltPredictions(ts, gen);
       }
       // Feeding status is cross-taxon (one all-taxa call), independent of the
       // tarantulas list — so scorpions/centipedes/etc. show in the widget too.
-      fetchAllFeedingStatuses();
+      fetchAllFeedingStatuses(gen);
 
       if (enclosuresRes?.data) {
         setEnclosures(enclosuresRes.data);
+        shownRef.current.enclosures = true;
       }
 
       if (statsRes?.data) applyCollectionStats(statsRes.data as CollectionAnalytics);
 
       if (Array.isArray(invertsRes?.data)) {
+        shownRef.current.inverts = true;
         setTotalAnimals(invertsRes.data.length);
         // Distinct species for the header subtitle. Derived from the list we
         // already have rather than a new endpoint. Keyed on species_id when
@@ -429,6 +461,7 @@ function DashboardHubScreen() {
       // don't contribute. Left null on request failure so the chip shows '—'
       // rather than a confident 0 we haven't actually verified.
       if (Array.isArray(feedersRes?.data)) {
+        shownRef.current.feeders = true;
         setFeederStockTotal(
           feedersRes.data
             .filter((c: any) => c?.is_active !== false)
@@ -444,28 +477,35 @@ function DashboardHubScreen() {
   };
 
   const applyCollectionStats = (stats: CollectionAnalytics) => {
+    shownRef.current.stats = true;
     setCollectionStats(stats);
     // Hand the count to the You tab's Analytics row (no request there).
     setCollectionAnimalCount(userIdRef.current, stats.total_animals || stats.total_tarantulas || 0);
   };
 
   // The focus refresh: two reads, no loading state. A failure keeps what's on
-  // screen (it was right a minute ago) rather than blanking the card.
+  // screen (it was right a minute ago) rather than blanking the card. Only
+  // runs while the bar is hidden (homeRefreshKind), so it can only ADD to the
+  // bar; a full load clears it.
   const refreshWhoNeedsMe = async () => {
     const tzOffset = new Date().getTimezoneOffset();
+    const gen = loads.current();
     const [statsRes] = await Promise.all([
       apiClient.get('/analytics/collection', { params: { tz_offset_minutes: tzOffset } }).catch((e) => {
         // Offline with no copy: what's on screen stays, with its true age.
-        if (isOfflineError(e)) offline.reset({ keptOld: true });
+        if (loads.isCurrent(gen) && keptOldFor(e, shownRef.current.stats)) offline.reset({ keptOld: true });
         return null;
       }),
-      fetchAllFeedingStatuses(),
+      fetchAllFeedingStatuses(gen),
     ]);
+    // A full load started meanwhile: it reads the same things again.
+    if (!loads.isCurrent(gen)) return;
     markCached(offline, statsRes);
     if (statsRes?.data) applyCollectionStats(statsRes.data as CollectionAnalytics);
   };
 
-  const fetchAllFeedingStatuses = async () => {
+  /** `gen`: the full-load generation this read belongs to (stale = dropped). */
+  const fetchAllFeedingStatuses = async (gen: number) => {
     // ONE all-taxa call — the same endpoint Feeding Day + the daily digest
     // read, so all three surfaces agree. `is_overdue` is species/life-stage
     // aware, excludes paused animals and includes never-fed animals whose first
@@ -478,19 +518,21 @@ function DashboardHubScreen() {
         `/inverts/feeding-status`,
         { params: { tz_offset_minutes: tzOffset } },
       );
-      markCached(offline, response);
+      // A newer full load reads it again: this late answer is dropped.
+      if (!markIfCurrent(loads, gen, offline, response)) return;
       const rows = response.data ?? [];
+      shownRef.current.feedingStatus = true;
       setFeedingStatusItems(rows);
       // After statuses load: the one-time "due" ask, only if something is due.
       // (The hook decides whether it has been asked already.)
       ask.maybeAskWhenDue(rows.some((r) => r.is_overdue));
     } catch (e) {
       // leave prior items in place on transient failure
-      if (isOfflineError(e)) offline.reset({ keptOld: true });
+      if (loads.isCurrent(gen) && keptOldFor(e, shownRef.current.feedingStatus)) offline.reset({ keptOld: true });
     }
   };
 
-  const fetchAllPremoltPredictions = async (_tarantulasList: Tarantula[]) => {
+  const fetchAllPremoltPredictions = async (_tarantulasList: Tarantula[], gen: number) => {
     // Single batch call to /premolt/dashboard — the canonical predictor
     // shared with PremoltAlertCard on the collection screen. Replaces N
     // calls to the legacy /tarantulas/<id>/premolt-prediction endpoint
@@ -499,13 +541,14 @@ function DashboardHubScreen() {
     const predictionMap = new Map<string, PremoltPrediction>();
     try {
       const response = await apiClient.get('/premolt/dashboard');
-      markCached(offline, response);
+      if (!markIfCurrent(loads, gen, offline, response)) return; // a newer full load reads it again
       const predictions: PremoltPrediction[] = response.data?.predictions ?? [];
       for (const p of predictions) {
         predictionMap.set(p.invert_id ?? p.tarantula_id, p);
       }
     } catch {
       // Leave map empty on error; UI gracefully renders zero alerts.
+      if (!loads.isCurrent(gen)) return;
     }
     setPremoltPredictions(predictionMap);
   };
@@ -1240,7 +1283,7 @@ function DashboardHubScreen() {
             hidden for 14 days by its X. */}
         {/* Offline entries the server refused when sent later. */}
         <OutboxNotice nameFor={nameForAnimal} />
-        <FirstFeedingCard items={firstFeedingItems} onLogged={fetchAllFeedingStatuses} />
+        <FirstFeedingCard items={firstFeedingItems} onLogged={() => (onLoggedRefreshKind(offlineSinceRef.current) === 'full' ? fetchDashboardData() : fetchAllFeedingStatuses(loads.current()))} />
 
         <CopilotStep
           text="Animals overdue for feeding show up here, most urgent first. Tap the check to log a feeding, or Start to work through them all."

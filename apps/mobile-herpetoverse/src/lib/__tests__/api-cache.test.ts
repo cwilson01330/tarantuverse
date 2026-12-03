@@ -54,14 +54,18 @@ const USER_A = { id: 'user-a', username: 'a', is_admin: true };
 const USER_B = { id: 'user-b', username: 'b' };
 
 type Reply = { status: number; data: unknown } | 'network' | 'timeout';
-let replies: Record<string, Reply> = {};
+/** A list answers its calls in order; its last reply then repeats. */
+let replies: Record<string, Reply | Reply[]> = {};
 const seen: string[] = [];
+const seenTimeouts: number[] = [];
 
 /** The transport: answers by path (below the base), records every call. */
 const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
   const path = String(config.url).replace(API_BASE, '').split('?')[0];
   seen.push(path);
-  const r = replies[path] ?? { status: 404, data: { detail: 'Not Found' } };
+  seenTimeouts.push(config.timeout as number);
+  const q = replies[path];
+  const r = (Array.isArray(q) ? (q.length > 1 ? q.shift() : q[0]) : q) ?? { status: 404, data: { detail: 'Not Found' } };
   if (r === 'network') throw new AxiosError('Network Error', AxiosError.ERR_NETWORK, config);
   if (r === 'timeout') throw new AxiosError('timeout of 30000ms exceeded', AxiosError.ECONNABORTED, config);
   const response = { data: r.data, status: r.status, statusText: String(r.status), headers: {}, config };
@@ -97,6 +101,7 @@ beforeEach(async () => {
   mockFail.set = false;
   replies = {};
   seen.length = 0;
+  seenTimeouts.length = 0;
   await setSimulateOffline(false);
   jest.clearAllMocks();
   signIn(USER_A);
@@ -253,6 +258,156 @@ describe('offline', () => {
     await apiClient.get(other);
     await settle();
     expect([...mockStore.keys()].some((k) => k.startsWith('offline_cache_v1'))).toBe(false);
+  });
+});
+
+// Fix for "the app says I'm offline although everything else is working"
+// (outputs/sdd/offline/false-offline-investigation.md): iOS drops sockets on
+// lock / resume / a network change, which reaches JS as ERR_NETWORK with no
+// response while the server is fine. One retry before the cache answers.
+describe('a connection the phone dropped (ERR_NETWORK, no response)', () => {
+  const count = (path: string) => seen.filter((p) => p === path).length;
+
+  test('a dropped GET is retried once and returns live data (no fromCache)', async () => {
+    replies['/animals/'] = { status: 200, data: ['old'] };
+    await apiClient.get('/animals/');
+    await settle();
+    seen.length = 0;
+
+    replies['/animals/'] = ['network', { status: 200, data: ['fresh'] }];
+    const started = Date.now();
+    const res = await apiClient.get('/animals/');
+    const waited = Date.now() - started;
+    await settle();
+
+    expect(res.data).toEqual(['fresh']);
+    expect(res.status).toBe(200);
+    expect((res as any).fromCache).toBeUndefined();
+    expect(cacheAtOf(res)).toBeNull();
+    expect(cacheAtOf(res.data)).toBeNull();
+    expect(count('/animals/')).toBe(2);
+    expect(waited).toBeGreaterThanOrEqual(250); // about 300 ms before the retry
+    // Stored as usual: the next offline read gets the fresh copy.
+    replies['/animals/'] = 'network';
+    expect((await apiClient.get('/animals/')).data).toEqual(['fresh']);
+  });
+
+  test('a dropped GET whose retry also fails is served from cache', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    replies[`/animals/${ID}`] = { status: 200, data: { id: ID } };
+    await apiClient.get(`/animals/${ID}`);
+    await settle();
+    now.mockRestore();
+    seen.length = 0;
+
+    replies[`/animals/${ID}`] = 'network';
+    const res = await apiClient.get(`/animals/${ID}`);
+
+    expect(res.data).toEqual({ id: ID });
+    expect((res as any).fromCache).toEqual({ at: 1_700_000_000_000 });
+    expect(count(`/animals/${ID}`)).toBe(2); // once, then the retry; never a loop
+  });
+
+  test('a dropped GET with no copy is retried once, then rejects with the offline error', async () => {
+    replies[`/animals/${ID}`] = 'network';
+    const err = await apiClient.get(`/animals/${ID}`).catch((e) => e);
+    expect(isOfflineError(err)).toBe(true);
+    expect(count(`/animals/${ID}`)).toBe(2);
+  });
+
+  test('a timeout is not retried', async () => {
+    replies['/animals/limits'] = { status: 200, data: { current_count: 1 } };
+    await apiClient.get('/animals/limits');
+    await settle();
+    seen.length = 0;
+    replies['/animals/limits'] = ['timeout', { status: 200, data: { current_count: 2 } }];
+    const res = await apiClient.get('/animals/limits');
+    expect(cacheAtOf(res)).not.toBeNull();
+    expect(count('/animals/limits')).toBe(1);
+  });
+
+  test('a POST is not retried (an allow-listed path, forced non-GET)', async () => {
+    replies['/animals/'] = ['network', { status: 201, data: { id: 'x' } }];
+    const err = await apiClient.request({ url: '/animals/', method: 'post', data: {} }).catch((e) => e);
+    expect(isOfflineError(err)).toBe(true);
+    expect(count('/animals/')).toBe(1);
+  });
+
+  test('a cancelled request (ERR_CANCELED) is never retried', async () => {
+    replies['/animals/'] = { status: 200, data: ['old'] };
+    await apiClient.get('/animals/');
+    await settle();
+    seen.length = 0;
+    const cancelling: AxiosAdapter = async (config) => {
+      seen.push('/animals/');
+      throw new AxiosError('canceled', AxiosError.ERR_CANCELED, config);
+    };
+    const err = await apiClient.get('/animals/', { adapter: cancelling }).catch((e) => e);
+    expect(err.code).toBe('ERR_CANCELED');
+    expect(count('/animals/')).toBe(1);
+  });
+
+  test('the retry has its own 10 s timeout, not the 30 s one', async () => {
+    replies['/animals/'] = ['network', { status: 200, data: ['fresh'] }];
+    await apiClient.get('/animals/');
+    expect(seenTimeouts).toEqual([30000, 10000]);
+  });
+
+  test('no retry under another account: a sign-out or switch during the wait rejects with the original error', async () => {
+    replies['/animals/'] = { status: 200, data: ['a-copy'] };
+    await apiClient.get('/animals/');
+    await settle();
+    seen.length = 0;
+    replies['/animals/'] = ['network', { status: 200, data: ['b-data'] }];
+    const pending = apiClient.get('/animals/').catch((e) => e);
+    await new Promise<void>((r) => setTimeout(r, 100)); // inside the 300 ms wait
+    signIn(USER_B);
+    const err = await pending;
+    expect(isOfflineError(err)).toBe(true);
+    expect(err.code).toBe('ERR_NETWORK');
+    expect(count('/animals/')).toBe(1);
+    await settle();
+    expect([...mockStore.keys()].some((k) => k.startsWith('offline_cache_v1') && k.includes('user-b'))).toBe(false);
+  });
+
+  test('no retry after a sign-out during the wait', async () => {
+    replies['/animals/'] = { status: 200, data: ['a-copy'] };
+    await apiClient.get('/animals/');
+    await settle();
+    seen.length = 0;
+    replies['/animals/'] = ['network', { status: 200, data: ['fresh'] }];
+    const pending = apiClient.get('/animals/').catch((e) => e);
+    await new Promise<void>((r) => setTimeout(r, 100));
+    signIn(null);
+    const err = await pending;
+    expect(isOfflineError(err)).toBe(true);
+    expect(count('/animals/')).toBe(1);
+  });
+
+  test('a 5xx or a 401 is not retried', async () => {
+    replies['/animals/'] = { status: 200, data: [1] };
+    await apiClient.get('/animals/');
+    await settle();
+    for (const status of [500, 502, 503, 504, 401]) {
+      seen.length = 0;
+      signIn(USER_A);
+      replies['/animals/'] = [{ status, data: '' }, { status: 200, data: ['fresh'] }];
+      await apiClient.get('/animals/').catch(() => null);
+      expect(count('/animals/')).toBe(1);
+    }
+  });
+
+  test('a non-allow-listed GET is not retried', async () => {
+    replies['/notifications/'] = ['network', { status: 200, data: [] }];
+    await expect(apiClient.get('/notifications/')).rejects.toBeTruthy();
+    expect(count('/notifications/')).toBe(1);
+  });
+
+  test('simulated offline is not retried', async () => {
+    await setSimulateOffline(true);
+    const err = await apiClient.get('/animals/').catch((e) => e);
+    expect(err.offlineSimulated).toBe(true);
+    expect(seen).toEqual([]);
   });
 });
 

@@ -119,7 +119,8 @@ apiClient.interceptors.response.use(
 // Read cache: a successful allow-listed GET (src/lib/offline/routes.ts) is
 // stored for the signed-in account; when the same GET later fails OFFLINE (no
 // response, timeout, 502/503/504, or Simulate offline) it resolves from that
-// copy with `response.fromCache = { at }` instead. Everything else - every
+// copy with `response.fromCache = { at }` instead (a connection the phone
+// dropped by itself is first tried once more; see isDroppedConnection). Everything else - every
 // online answer, every 4xx/5xx other than 502-504, every non-allow-listed
 // request - behaves exactly as before. A cache failure never changes a
 // request's outcome: writes are fire-and-forget, reads fall back to the
@@ -249,6 +250,30 @@ function simulatedOfflineError(config: InternalAxiosRequestConfig): AxiosError {
   return err;
 }
 
+/**
+ * A connection the phone dropped by itself. iOS closes sockets when the app is
+ * locked or sent to the background, on resume and on a Wi-Fi / cellular
+ * handoff; the request then fails as ERR_NETWORK with no response while the
+ * server is fine (it logs a 499). Treating that one failure as "offline"
+ * showed the bar over a working connection, so an allow-listed GET that fails
+ * this way is tried once more, about DROPPED_RETRY_DELAY_MS later, before the
+ * phone's copy answers. Timeouts, any HTTP answer (5xx, 401...), Simulate
+ * offline and every non-GET are never retried.
+ */
+export const DROPPED_RETRY_DELAY_MS = 300;
+/** The retry gets its own, shorter limit: a flaky link shouldn't hold a screen for another 30 s. */
+export const DROPPED_RETRY_TIMEOUT_MS = 10000;
+/** Set on the retried request's config, so a retry is never retried again. */
+const DROPPED_RETRY_FLAG = '__offlineDroppedRetry';
+
+function isDroppedConnection(error: unknown, config: InternalAxiosRequestConfig): boolean {
+  const e = error as { response?: unknown; code?: string; offlineSimulated?: boolean } | null;
+  if (!e || e.response || e.offlineSimulated === true) return false;
+  if (e.code !== AxiosError.ERR_NETWORK) return false;
+  if ((config.method ?? 'get').toLowerCase() !== 'get') return false;
+  return (config as unknown as Record<string, unknown>)[DROPPED_RETRY_FLAG] !== true;
+}
+
 apiClient.interceptors.request.use(async (config) => {
   await simulateLoaded;
   if (simulateOffline) throw simulatedOfflineError(config);
@@ -293,6 +318,22 @@ apiClient.interceptors.response.use(
       if (!accountId) return Promise.reject(error);
       // Sent under another account (sign-in changed meanwhile): not ours to answer.
       if (sentAs.has(config) && sentAs.get(config) !== accountId) return Promise.reject(error);
+      if (isDroppedConnection(error, config)) {
+        await new Promise<void>((resolve) => setTimeout(resolve, DROPPED_RETRY_DELAY_MS));
+        // Signed out or switched accounts during the wait: no retry under a
+        // different account; the original error stands.
+        if ((await offlineAccountId()) !== sentAs.get(config)) return Promise.reject(error);
+        // The retry runs through every interceptor: an answer is stored and
+        // returned like any online answer (no fromCache), a 401 signs out as
+        // usual, and a second drop comes back here flagged, so it is answered
+        // from the copy (or rejects) exactly as before. Returned, not awaited:
+        // its outcome is the request's outcome, never this catch's.
+        return apiClient.request({
+          ...config,
+          timeout: DROPPED_RETRY_TIMEOUT_MS,
+          [DROPPED_RETRY_FLAG]: true,
+        } as InternalAxiosRequestConfig);
+      }
       const hit = await cacheFor(accountId).get(key);
       if (!hit) return Promise.reject(error);
       tagFromCache(hit.data, hit.at);
