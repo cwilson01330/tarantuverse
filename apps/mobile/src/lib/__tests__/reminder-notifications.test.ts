@@ -1,4 +1,5 @@
 import { handleNotificationResponse } from '../../services/reminder-notifications';
+import { ALREADY_LOGGED_TOAST } from '../offline/pending';
 
 const ID = '3f2b8c1e-1111-4222-8333-444455556666';
 const DEFAULT = 'expo.modules.notifications.actions.DEFAULT';
@@ -160,5 +161,59 @@ describe('registerReminderCategories', () => {
     await expect(register()).resolves.toBeUndefined();
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+
+// Final review M1: a meal logged offline that is still waiting on this phone
+// must not be logged a second time by the reminder's Fed / Refused button.
+describe('handleNotificationResponse: a meal already waiting on this phone', () => {
+  it('fed: does not post, toasts "Already logged on this phone" and dismisses', async () => {
+    const alreadyLogged = jest.fn().mockResolvedValue(true);
+    const d = deps({ alreadyLogged });
+    await handleNotificationResponse(resp('fed') as any, d);
+    expect(alreadyLogged).toHaveBeenCalledWith(ID);
+    expect(d.post).not.toHaveBeenCalled();
+    expect(d.showToast).toHaveBeenCalledWith('Already logged on this phone');
+    expect(ALREADY_LOGGED_TOAST).toBe('Already logged on this phone');
+    expect(d.dismiss).toHaveBeenCalledWith('req-1');
+  });
+
+  it('refused: does not post either', async () => {
+    const d = deps({ alreadyLogged: jest.fn().mockResolvedValue(true) });
+    await handleNotificationResponse(resp('refused') as any, d);
+    expect(d.post).not.toHaveBeenCalled();
+    expect(d.showToast).toHaveBeenCalledWith('Already logged on this phone');
+  });
+
+  it('tomorrow is a snooze, not a meal: it never asks and still posts', async () => {
+    const alreadyLogged = jest.fn().mockResolvedValue(true);
+    const d = deps({ alreadyLogged });
+    await handleNotificationResponse(resp('tomorrow') as any, d);
+    expect(alreadyLogged).not.toHaveBeenCalled();
+    expect(d.post).toHaveBeenCalledWith(ID, { action: 'tomorrow', reminder_date: expect.any(String) });
+  });
+
+  it('nothing waiting: posts as before', async () => {
+    const d = deps({ alreadyLogged: jest.fn().mockResolvedValue(false) });
+    await handleNotificationResponse(resp('fed') as any, d);
+    expect(d.post).toHaveBeenCalledTimes(1);
+    expect(d.showToast).toHaveBeenCalledWith('Logged: Rosie ate');
+  });
+
+  it('a check that throws falls back to posting (the old behaviour)', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const d = deps({ alreadyLogged: jest.fn().mockRejectedValue(new Error('storage')) });
+    await handleNotificationResponse(resp('fed') as any, d);
+    expect(d.post).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('signed out never asks', async () => {
+    const alreadyLogged = jest.fn().mockResolvedValue(true);
+    const d = deps({ alreadyLogged, isSignedIn: jest.fn().mockReturnValue(false) });
+    await handleNotificationResponse(resp('fed') as any, d);
+    expect(alreadyLogged).not.toHaveBeenCalled();
+    expect(d.post).not.toHaveBeenCalled();
   });
 });

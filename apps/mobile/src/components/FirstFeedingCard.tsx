@@ -81,7 +81,7 @@ export function FirstFeedingCard({ items, onLogged }: FirstFeedingCardProps) {
           id,
           `/inverts/${id}/feedings`,
           { fed_at: iso, accepted: true },
-          { clientId: attempts.idFor(key) },
+          { clientId: attempts.idFor(key), label: active.name },
         );
         setLogged((prev) => new Set(prev).add(id));
         if (res.queued) notifyQueued(res, showReminderToast);

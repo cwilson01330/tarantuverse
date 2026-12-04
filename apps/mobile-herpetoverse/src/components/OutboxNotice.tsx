@@ -16,7 +16,7 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTheme } from '../contexts/ThemeContext';
 import { TYPE } from '../theme/type';
 import { usePendingLogs } from '../lib/offline/usePendingLogs';
-import { describeEntry, rejectedNoticeTitle } from '../lib/offline/pending';
+import { describeEntry, entryLabel, rejectedNoticeTitle } from '../lib/offline/pending';
 
 export function OutboxNotice({ nameFor }: { nameFor?: (animalId: string) => string | null | undefined }) {
   const { colors, layout } = useTheme();
@@ -47,7 +47,7 @@ export function OutboxNotice({ nameFor }: { nameFor?: (animalId: string) => stri
         </Text>
       </View>
       {rejected.map((e) => {
-        const what = describeEntry(e, nameFor?.(e.animalId) ?? null);
+        const what = describeEntry(e, entryLabel(e, nameFor));
         return (
           <View
             key={e.id}

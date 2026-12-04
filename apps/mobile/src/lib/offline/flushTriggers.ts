@@ -30,6 +30,7 @@ import {
 import { tvOutbox, OUTBOX_POST_TIMEOUT_MS } from './logs';
 import { outboxEvents, OUTBOX_CHANGED, OUTBOX_SENT } from './events';
 import type { FlushResult, OutboxEntry } from './outbox';
+import { isAcceptedFeeding, isFedWhilePending } from './pending';
 
 /** Quiet time after the last 2xx before a flush starts. */
 export const FLUSH_DEBOUNCE_MS = 1500;
@@ -56,6 +57,14 @@ function accountChangedError() {
  * per waiting entry.
  */
 export type FlushMode = { connection?: boolean };
+
+/**
+ * Animals whose waiting accepted meal was sent in the last few minutes, so a
+ * reminder button tapped right after the app-open flush sent it still counts
+ * it (reminderAlreadyLogged). In memory only.
+ */
+const RECENT_MEAL_MS = 10 * 60 * 1000;
+const recentlySentMeals = new Map<string, number>();
 
 let inflight: Promise<FlushResult | null> | null = null;
 let inflightConnection = false;
@@ -101,7 +110,9 @@ async function runFlush(mode: FlushMode): Promise<FlushResult | null> {
       timeout: OUTBOX_POST_TIMEOUT_MS,
       [FLUSH_FLAG]: true,
     };
-    return apiClient.post(e.variables.path, e.variables.body, config);
+    const res = await apiClient.post(e.variables.path, e.variables.body, config);
+    if (isAcceptedFeeding(e)) recentlySentMeals.set(e.animalId, Date.now());
+    return res;
   };
   const result = await tvOutbox.flush(accountId, send, {
     isCurrent: () => signedInAccountIdSync() === accountId,
@@ -207,6 +218,26 @@ export function startOutboxFlushTriggers(): () => void {
     debounceTimer = null;
     retryTimer = null;
   };
+}
+
+/**
+ * A reminder's Fed / Refused button was tapped (final review M1). True when
+ * this phone already logged a meal for the animal: an accepted feeding is
+ * waiting in the outbox (it is sent now, and the reminder action must NOT be
+ * posted, or the animal gets two meals), or one was sent in the last few
+ * minutes (the app-open flush can beat the button). False when signed out or
+ * nothing is waiting; a waiting refusal doesn't count. Storage errors throw:
+ * the caller then posts as before.
+ */
+export async function reminderAlreadyLogged(animalId: string): Promise<boolean> {
+  const accountId = await offlineAccountId();
+  if (!accountId) return false;
+  const sentAt = recentlySentMeals.get(animalId);
+  if (sentAt !== undefined && Date.now() - sentAt < RECENT_MEAL_MS) return true;
+  const waiting = await tvOutbox.list(accountId);
+  if (!isFedWhilePending(animalId, waiting)) return false;
+  await flushOutbox({ connection: true });
+  return true;
 }
 
 /**

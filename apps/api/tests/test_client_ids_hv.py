@@ -381,3 +381,26 @@ def test_concurrent_same_client_id_one_row(client, db_session, owner):
     assert r2.status_code == 200, r2.text
     assert r2.json()["id"] == r1.json()["id"]
     assert count(db_session, FeedingLog, cid) == 1
+
+
+def test_bulk_then_single_replay_returns_bulk_row(client, db_session, owner):
+    """Spec section 9 call 1: Feeding Day timed out on the phone but the bulk
+    landed; the outbox then sends each animal on /animals/{id}/feedings with the
+    bulk's client_id and its own body. Each answers 200 with the row the bulk
+    made; nothing new is written."""
+    a, b = mk_snake(client, owner, "A"), mk_snake(client, owner, "B")
+    ca, cb = uuid.uuid4(), uuid.uuid4()
+    bulk = {"animal_ids": [a, b], "fed_at": now_iso(hours=1), "client_ids": {a: str(ca), b: str(cb)}}
+    rb = client.post("/api/v1/animals/bulk-feedings", json=bulk, headers=hdr(owner))
+    assert rb.status_code == 201, rb.text
+    assert rb.json()["created_count"] == 2
+    # created_ids are animal ids; the bulk's rows are found by their client_ids.
+    bulk_row = {cid: str(db_session.query(FeedingLog).filter(FeedingLog.client_id == cid).one().id) for cid in (ca, cb)}
+
+    for aid, cid in ((a, ca), (b, cb)):
+        single = {"fed_at": now_iso(minutes=5), "accepted": True, "food_type": "mouse", "client_id": str(cid)}
+        rs = client.post(f"/api/v1/animals/{aid}/feedings", json=single, headers=hdr(owner))
+        assert rs.status_code == 200, rs.text
+        assert rs.json()["id"] == bulk_row[cid]
+        assert count(db_session, FeedingLog, cid) == 1
+        assert db_session.query(FeedingLog).filter(FeedingLog.animal_id == uuid.UUID(aid)).count() == 1

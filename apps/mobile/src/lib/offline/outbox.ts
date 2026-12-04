@@ -50,6 +50,12 @@ export type OutboxEntry = {
   /** e.g. ['feeding', 'create'] */
   mutationKey: readonly string[];
   animalId: string;
+  /**
+   * The animal's name when the entry was made, for the "couldn't be saved"
+   * notice (a died or transferred animal is no longer in the lists the notice
+   * could look it up in). Never sent. Older entries have none.
+   */
+  label?: string;
   variables: { path: string; body: Record<string, unknown> };
   createdAt: number;
   attempts: number;

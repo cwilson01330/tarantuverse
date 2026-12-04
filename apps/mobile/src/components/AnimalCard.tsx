@@ -31,6 +31,7 @@ import { getImageUrl } from '../utils/image-url';
 import { taxonMdiIcon } from '../lib/inverts';
 import { feedingStatusText } from '../lib/first-feeding';
 import { pauseLabel } from '../lib/post-molt';
+import { quickFedAllowed } from '../lib/offline/pending';
 import { TYPE } from '../theme/tokens';
 
 /** Fully rounded pill (not a themed card radius). */
@@ -186,6 +187,12 @@ export function AnimalCard({
   const styles = makeStyles(colors);
   const status = feedingLine(feeding, colors, !!pendingFeeding?.fed);
   const showPhoto = !!photoUrl && !imgFailed;
+  // Like Home: no one-tap buttons while "Fed · waiting to send" shows, so a
+  // second tap can't become a second meal. Refused goes too: alone it would
+  // stretch into the spot where Fed was, and a stray refusal feeds premolt.
+  const quickAllowed = quickFedAllowed(pendingFeeding);
+  const quickFeed = quickAllowed ? onQuickFeed : undefined;
+  const quickRefuse = quickAllowed ? onQuickRefuse : undefined;
 
   const sexKnown = sex === 'male' || sex === 'female';
   const a11ySex = sexKnown ? sex : 'unknown sex';
@@ -347,16 +354,16 @@ export function AnimalCard({
             never happened and can push an animal to "likely in premolt" on
             fabricated evidence. Refused is the one that must be hard to hit
             by accident. */}
-        {(!!onQuickFeed || !!onQuickRefuse) && (
+        {(!!quickFeed || !!quickRefuse) && (
           <View style={styles.quickRow}>
-            {!!onQuickFeed && (
+            {!!quickFeed && (
               <TouchableOpacity
                 style={[
                   styles.feedButton,
                   { borderColor: colors.border },
                   quickFeedBusy && { opacity: 0.5 },
                 ]}
-                onPress={onQuickFeed}
+                onPress={quickFeed}
                 disabled={quickFeedBusy}
                 accessibilityRole="button"
                 accessibilityLabel={`Log an accepted feeding for ${displayName}`}
@@ -374,14 +381,14 @@ export function AnimalCard({
               </TouchableOpacity>
             )}
 
-            {!!onQuickRefuse && (
+            {!!quickRefuse && (
               <TouchableOpacity
                 style={[
                   styles.feedButton,
                   { borderColor: colors.border },
                   quickFeedBusy && { opacity: 0.5 },
                 ]}
-                onPress={onQuickRefuse}
+                onPress={quickRefuse}
                 disabled={quickFeedBusy}
                 accessibilityRole="button"
                 accessibilityLabel={`Log a refused feeding for ${displayName}`}

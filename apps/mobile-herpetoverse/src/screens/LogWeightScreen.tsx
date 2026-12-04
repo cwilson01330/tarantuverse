@@ -70,9 +70,13 @@ function isoToYMD(iso: string): string {
 
 export function LogWeightScreen() {
   const router = useRouter();
-  const { id, weightId } = useLocalSearchParams<{
+  // `name` (optional) is the animal's name from the screen that opened this
+  // form; it is kept only with an entry saved on this phone, for the
+  // "couldn't be saved" notice.
+  const { id, weightId, name } = useLocalSearchParams<{
     id?: string;
     weightId?: string;
+    name?: string;
   }>();
   const isEdit = Boolean(weightId);
   const { colors, layout } = useTheme();
@@ -144,6 +148,7 @@ export function LogWeightScreen() {
       } else {
         const res = await createWeightLog(id as string, payload, {
           clientId: saveAttempts.idFor('form'),
+          label: typeof name === 'string' ? name : undefined,
         });
         saveAttempts.settle('form');
         // Kept on this phone: say so; it sends when the connection is back.

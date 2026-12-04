@@ -10,7 +10,7 @@ import { useTheme } from '../../src/contexts/ThemeContext';
 import { AppHeader } from '../../src/components/AppHeader';
 import DateInput from '../../src/components/DateInput';
 import {
-  getInvert, createInvertFeeding, updateInvertFeeding, foodVocabularyFor, splitStoredFood, foodTypeToSave,
+  getInvert, invertDisplayName, createInvertFeeding, updateInvertFeeding, foodVocabularyFor, splitStoredFood, foodTypeToSave,
   type InvertTaxon,
 } from '../../src/lib/inverts';
 import { parseLocalDate, toISODateLocal } from '../../src/utils/date';
@@ -42,6 +42,8 @@ export default function AddInvertFeedingScreen() {
   const iconColor = layout.useGradient ? '#fff' : colors.textPrimary;
 
   const [taxon, setTaxon] = useState<InvertTaxon | null>(null);
+  /** For the "couldn't be saved" notice if this entry is queued offline. */
+  const [animalName, setAnimalName] = useState<string | undefined>(undefined);
   const [date, setDate] = useState(fed_at ? toISODateLocal(new Date(fed_at)) : toISODateLocal(new Date()));
   /** Selected chip ('' = none — an edited feeding that never had a food type
    *  stays without one rather than becoming a guessed "Cricket"). Resolved once
@@ -74,7 +76,10 @@ export default function AddInvertFeedingScreen() {
     if (!id) return;
     setOfflineMiss(false);
     getInvert(id)
-      .then((i) => setTaxon(i.taxon))
+      .then((i) => {
+        setTaxon(i.taxon);
+        setAnimalName(invertDisplayName(i));
+      })
       .catch((err) => { if (isOfflineError(err)) setOfflineMiss(true); });
   }, [id]);
   useEffect(() => { loadTaxon(); }, [loadTaxon]);
@@ -113,7 +118,7 @@ export default function AddInvertFeedingScreen() {
       if (isEdit && logId) {
         await updateInvertFeeding(logId, payload);
       } else {
-        const res = await createInvertFeeding(taxon, id, payload, { clientId: attempts.idFor('form') });
+        const res = await createInvertFeeding(taxon, id, payload, { clientId: attempts.idFor('form'), label: animalName });
         attempts.settle('form');
         notifyQueued(res, showReminderToast);
       }

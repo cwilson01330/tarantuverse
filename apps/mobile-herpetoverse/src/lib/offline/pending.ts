@@ -9,9 +9,11 @@
  *
  * Kinds: 'feeding', 'shed' and 'weight' (Task 9). Sheds and weigh-ins are
  * never meals; a waiting one is a plain history row ("Waiting to send", its
- * note) and nothing is worked out from it on the phone (no weight trend). A quick-feed entry has no `accepted` in its body (it is accepted by
- * definition) and no `fed_at` (the server stamps it), so it counts as a meal
- * and its time falls back to when it was logged on the phone.
+ * note) and nothing is worked out from it on the phone (no weight trend).
+ * A quick-feed entry has no `accepted` in its body (it is accepted by
+ * definition), so it counts as a meal. Its queued body carries `fed_at`, the
+ * moment of the tap (logs.ts `queuedBody`); only the online quick-feed sends
+ * no date and lets the server stamp it.
  */
 import type { OutboxEntry, RejectedEntry } from './outbox';
 import { rowNote } from '../log-notes';
@@ -20,6 +22,8 @@ export const WAITING_TO_SEND = 'Waiting to send';
 export const FED_WAITING = 'Fed · waiting to send';
 export const REFUSED_WAITING = 'Refused · waiting to send';
 export const QUEUED_TOAST = "Saved on this phone · sends when you're back online";
+/** A reminder's Fed / Refused tapped while this animal's meal is still waiting on the phone. */
+export const ALREADY_LOGGED_TOAST = 'Already logged on this phone';
 
 /** "1 entry couldn't be saved" / "{n} entries couldn't be saved". */
 export function rejectedNoticeTitle(n: number): string {
@@ -65,11 +69,32 @@ export function pendingFeedingTag(
   return pendingFeedingsFor(animalId, pending).length > 0 ? { label: REFUSED_WAITING, fed: false } : null;
 }
 
+/**
+ * Whether a list row may offer its one-tap "Fed" button. Not while a
+ * waiting accepted meal shows "Fed · waiting to send": a second tap would be
+ * a second meal once the 2-minute reuse of the client_id has passed.
+ */
+export function quickFedAllowed(tag: { fed: boolean } | null | undefined): boolean {
+  return !tag?.fed;
+}
+
 /** When the entry happened, as the keeper logged it (not when it was sent). */
 export function entryTime(e: Pick<OutboxEntry, 'variables' | 'createdAt'>): string {
   const b = e.variables.body;
   const at = b.fed_at ?? b.shed_at ?? b.weighed_at;
   return typeof at === 'string' && at ? at : new Date(e.createdAt).toISOString();
+}
+
+/**
+ * The name the "couldn't be saved" notice shows for an entry: the name
+ * stored when it was logged, else whatever `nameFor` finds, else none.
+ */
+export function entryLabel(
+  e: Pick<OutboxEntry, 'animalId' | 'label'>,
+  nameFor?: (animalId: string) => string | null | undefined,
+): string | null {
+  const own = typeof e.label === 'string' ? e.label.trim() : '';
+  return own || nameFor?.(e.animalId) || null;
 }
 
 /** Short words for one entry in the "couldn't be saved" notice. */

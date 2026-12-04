@@ -307,6 +307,7 @@ export function LogFeedingScreen() {
       } else {
         const res = await createFeeding(id as string, payload, {
           clientId: saveAttempts.idFor('form'),
+          label: animalName ?? undefined,
         });
         saveAttempts.settle('form');
         // Kept on this phone: say so; it sends when the connection is back.

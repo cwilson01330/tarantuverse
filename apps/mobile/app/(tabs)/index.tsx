@@ -661,7 +661,7 @@ function DashboardHubScreen() {
         item.id,
         `/${base}/${item.id}/feedings`,
         { fed_at: new Date().toISOString(), accepted: true },
-        { clientId: feedAttempts.idFor(key) },
+        { clientId: feedAttempts.idFor(key), label: nameForAnimal(item.id) ?? undefined },
       );
       if (res.queued) {
         // Saved on this phone: keep the row, now tagged "Fed · waiting to send".

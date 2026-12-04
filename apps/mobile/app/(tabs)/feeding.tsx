@@ -301,8 +301,11 @@ export default function FeedingDayScreen() {
       // Online: the same bulk request as before plus client_ids. Offline: one
       // waiting entry per animal (spec 2026-12-01 section 9 call 1).
       const clientIds: Record<string, string> = {};
+      const labels: Record<string, string> = {};
       ids.forEach((id, i) => {
         clientIds[id] = feedAttempts.idFor(keys[i]);
+        const row = items.find((a) => a.id === id);
+        if (row) labels[id] = displayName(row);
       });
       const out = await queueBulkFeedings(
         {
@@ -311,7 +314,7 @@ export default function FeedingDayScreen() {
           food_type: foodType.trim() || undefined,
           notes: notes.trim() || undefined,
         },
-        { clientIds },
+        { clientIds, labels },
       );
       if (out.queued) {
         setSheetOpen(false);

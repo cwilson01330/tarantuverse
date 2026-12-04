@@ -46,6 +46,7 @@ import {
   type Animal,
   type FeedingLog,
   type PreySuggestion,
+  animalTitle,
   createFeeding,
   getPreySuggestion,
   quickFeedAnimal,
@@ -211,6 +212,7 @@ export function FeedingCard({
     const key = `${animal.id}|${animal.feeds_on_cgd ? 'cgd' : 'fed'}`;
     try {
       const clientId = feedAttempts.idFor(key);
+      const label = animalTitle(animal);
       const res = animal.feeds_on_cgd
         ? await createFeeding(
             animal.id,
@@ -219,10 +221,10 @@ export function FeedingCard({
               food_type: DEFAULT_CGD_FOOD_TYPE,
               accepted: true,
             },
-            { clientId },
+            { clientId, label },
           )
         : // Server reuses the last meal's type and size.
-          await quickFeedAnimal(animal.id, { clientId });
+          await quickFeedAnimal(animal.id, { clientId, label });
       // Kept on this phone: the verdict and history show it waiting; a
       // refetch now would only read the phone's copy.
       if (res.queued) notifyQueued(res, showReminderToast);

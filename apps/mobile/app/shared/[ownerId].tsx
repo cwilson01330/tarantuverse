@@ -82,7 +82,7 @@ function SharedCollectionScreen() {
   useFocusEffect(useCallback(() => { void load(); }, [load]));
   useRefetchOnOutboxSent(() => load());
 
-  const log = async (id: string, accepted: boolean) => {
+  const log = async (id: string, accepted: boolean, label?: string) => {
     if (busy) return;
     setBusy(id);
     const key = `${id}|${accepted ? 'fed' : 'refused'}`;
@@ -92,7 +92,7 @@ function SharedCollectionScreen() {
         id,
         `/inverts/${id}/feedings`,
         { fed_at: new Date().toISOString(), accepted },
-        { clientId: feedAttempts.idFor(key) },
+        { clientId: feedAttempts.idFor(key), label },
       );
       // Queued: the row shows "Fed · waiting to send" from the outbox instead.
       if (res.queued) notifyQueued(res, showReminderToast);
@@ -164,10 +164,10 @@ function SharedCollectionScreen() {
                 ) : canLog ? (
                   <View style={styles.row}>
                     <View style={styles.flexBtn}>
-                      <SitterButton label="Fed" busy={busy === d.id} disabled={!!busy} onPress={() => log(d.id, true)} />
+                      <SitterButton label="Fed" busy={busy === d.id} disabled={!!busy} onPress={() => log(d.id, true, title(d))} />
                     </View>
                     <View style={styles.flexBtn}>
-                      <SitterButton label="Refused" variant="secondary" disabled={!!busy} onPress={() => log(d.id, false)} />
+                      <SitterButton label="Refused" variant="secondary" disabled={!!busy} onPress={() => log(d.id, false, title(d))} />
                     </View>
                   </View>
                 ) : null}

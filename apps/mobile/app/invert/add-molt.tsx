@@ -162,7 +162,10 @@ export default function AddInvertMoltScreen() {
       if (isEdit && logId) {
         await updateInvertMolt(logId, payload);
       } else {
-        const res = await createInvertMolt(taxon, id, payload, { clientId: attempts.idFor('form') });
+        const res = await createInvertMolt(taxon, id, payload, {
+          clientId: attempts.idFor('form'),
+          label: animal ? invertDisplayName(animal) : undefined,
+        });
         attempts.settle('form');
         // The helper decides which follow-ups run; queued = none of them.
         // The photo-offer rule is only read when queued (online reads it below, as before).

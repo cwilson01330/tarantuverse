@@ -78,7 +78,7 @@ export function FirstFeedingCard({ items, onLogged }: FirstFeedingCardProps) {
       try {
         // Online: today's POST plus a client_id. Offline: kept on this phone
         // (NotSavedError if it can't be), and the card still drops the row.
-        const res = await createFeeding(id, { fed_at: iso, accepted: true }, { clientId: attempts.idFor(key) });
+        const res = await createFeeding(id, { fed_at: iso, accepted: true }, { clientId: attempts.idFor(key), label: active.name });
         setLogged((prev) => new Set(prev).add(id));
         if (res.queued) notifyQueued(res, showReminderToast);
         else onLogged();

@@ -826,7 +826,7 @@ function CollectionScreen() {
         target.id,
         path,
         { fed_at: new Date().toISOString(), accepted },
-        { clientId: feedAttempts.idFor(key) },
+        { clientId: feedAttempts.idFor(key), label: target.name },
       ).finally(() => feedAttempts.settle(key));
       if (res.queued) {
         // Saved on this phone: the card shows "waiting to send" until it goes.
@@ -899,7 +899,7 @@ function CollectionScreen() {
         id,
         path,
         { fed_at: new Date().toISOString(), accepted },
-        { clientId: feedAttempts.idFor(key) },
+        { clientId: feedAttempts.idFor(key), label: displayName },
       ).finally(() => feedAttempts.settle(key));
       if (res.queued) {
         notifyQueued(res, showReminderToast);

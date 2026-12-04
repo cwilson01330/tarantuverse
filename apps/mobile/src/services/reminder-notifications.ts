@@ -10,6 +10,7 @@
  */
 import { resolveDeeplink } from '../lib/deeplinks';
 import { actionFromIdentifier, toastFor, type ReminderAction } from '../lib/reminder-actions';
+import { ALREADY_LOGGED_TOAST } from '../lib/offline/pending';
 
 export const DEFAULT_ACTION = 'expo.modules.notifications.actions.DEFAULT';
 
@@ -41,6 +42,14 @@ export interface ResponseDeps {
    * never allowed to throw.
    */
   dismiss?: (notificationId: string) => Promise<void> | void;
+  /**
+   * Offline mode (final review M1): true when this phone already logged a
+   * meal for the animal that may not have reached the server yet (a waiting
+   * accepted feeding, which this call sends). Fed / Refused then post
+   * nothing, so the animal never gets a second meal. Optional; if it throws,
+   * the button posts as before.
+   */
+  alreadyLogged?: (animalId: string) => Promise<boolean>;
 }
 
 /** Local calendar day as YYYY-MM-DD (fallback when a push has no reminder_date). */
@@ -89,6 +98,19 @@ export async function handleNotificationResponse(response: ResponseLike, deps: R
     }
     const invertId = typeof data.invert_id === 'string' ? data.invert_id : null;
     if (!invertId) return;
+    if ((action === 'fed' || action === 'refused') && deps.alreadyLogged) {
+      let logged = false;
+      try {
+        logged = await deps.alreadyLogged(invertId);
+      } catch (error) {
+        console.warn('[Reminders] could not check meals waiting on this phone', error);
+      }
+      if (logged) {
+        deps.showToast(ALREADY_LOGGED_TOAST);
+        await dismissIt();
+        return;
+      }
+    }
     const reminderDate = typeof data.reminder_date === 'string' && data.reminder_date ? data.reminder_date : localToday();
     try {
       const result = await deps.post(invertId, { action, reminder_date: reminderDate });

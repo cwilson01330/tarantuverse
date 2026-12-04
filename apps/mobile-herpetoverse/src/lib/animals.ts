@@ -524,7 +524,7 @@ export interface AnimalLimits {
  */
 export async function quickFeedAnimal(
   animalId: string,
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<FeedingSaveResult> {
   // Offline mode: the online body is exactly `{ client_id }` (old builds sent
   // none). Only a QUEUED entry also carries `fed_at`, the moment of the tap,
@@ -622,7 +622,7 @@ export interface CreateWeightLogPayload {
 export async function createWeightLog(
   animalId: string,
   payload: CreateWeightLogPayload,
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<{ queued: boolean; log: WeightLog | null }> {
   const res = await queueLog(
     'weight',
@@ -682,7 +682,7 @@ export type FeedingSaveResult = { queued: false; log: FeedingLog } | { queued: t
 export async function createFeeding(
   animalId: string,
   payload: CreateFeedingPayload,
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<FeedingSaveResult> {
   const res = await queueLog(
     'feeding',
@@ -737,7 +737,7 @@ export interface CreateShedPayload {
 export async function createShed(
   animalId: string,
   payload: CreateShedPayload,
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<{ queued: boolean; log: ShedLog | null }> {
   const res = await queueLog(
     'shed',
@@ -865,7 +865,7 @@ export type BulkFeedResult = BulkFeedingResult;
  */
 export async function bulkFeedAnimals(
   payload: BulkFeedPayload,
-  opts?: { clientIds?: Record<string, string> },
+  opts?: { clientIds?: Record<string, string>; labels?: Record<string, string> },
 ): Promise<QueueBulkResult> {
   return queueBulkFeedings(payload, opts);
 }

@@ -716,7 +716,7 @@ export async function createInvertFeeding(
   _taxon: InvertTaxon,
   id: string,
   payload: { fed_at: string; food_type?: string | null; food_size?: string | null; accepted?: boolean; notes?: string | null; quantity?: number },
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<{ queued: boolean; log: InvertFeedingLog | null }> {
   const res = await queueLog('feeding', id, `/inverts/${id}/feedings`, payload, opts);
   return { queued: res.queued, log: res.queued ? null : (res.result as InvertFeedingLog) };
@@ -737,7 +737,7 @@ export async function createInvertMolt(
   _taxon: InvertTaxon,
   id: string,
   payload: { molted_at: string; notes?: string | null } & InvertMoltMeasurements,
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<{ queued: boolean; log: InvertMoltLog | null }> {
   const res = await queueLog('molt', id, `/inverts/${id}/molts`, payload, opts);
   return { queued: res.queued, log: res.queued ? null : (res.result as InvertMoltLog) };
@@ -750,7 +750,7 @@ export async function createInvertMolt(
 export async function createTarantulaMolt(
   id: string,
   payload: { molted_at: string } & Record<string, unknown>,
-  opts?: { clientId?: string },
+  opts?: { clientId?: string; label?: string },
 ): Promise<{ queued: boolean; log: { id: string } | null }> {
   const res = await queueLog('molt', id, `/tarantulas/${id}/molts`, payload, opts);
   return { queued: res.queued, log: res.queued ? null : (res.result as { id: string }) };

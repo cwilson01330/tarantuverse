@@ -1,6 +1,14 @@
 {
   "tarantuverse": [
     {
+      "id": "2026-12-07-log-without-a-signal",
+      "published_on": "2026-12-07",
+      "title": "Log feedings in the app without a signal",
+      "body": "In the mobile app, main screens now show what you last loaded when there's no signal. Feedings and molts you log offline are saved on your phone and sent when you're back online, and never entered twice.",
+      "premium": false,
+      "action": { "label": "Open Feeding Day", "target": "feeding_day" }
+    },
+    {
       "id": "2026-11-30-premolt-v2",
       "published_on": "2026-11-30",
       "title": "Premolt alerts for more of your animals",
@@ -105,6 +113,14 @@
     }
   ],
   "herpetoverse": [
+    {
+      "id": "2026-12-07-log-without-a-signal",
+      "published_on": "2026-12-07",
+      "title": "Log feedings, sheds and weights offline in the app",
+      "body": "In the mobile app, main screens now show what you last loaded when there's no signal. Feedings, sheds and weights you log offline are saved on your phone and sent when you're back online, and never entered twice.",
+      "premium": false,
+      "action": { "label": "Open Feeding Day", "target": "feeding_day" }
+    },
     {
       "id": "2026-11-23-smart-reminders",
       "published_on": "2026-11-23",

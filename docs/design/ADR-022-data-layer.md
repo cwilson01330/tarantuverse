@@ -144,6 +144,7 @@ Both are per account and both are cleared together:
   stamped `account@generation`, and the write is refused unless both still match, so a
   save queued before a sign-out can't land after the same account signs back in
   (restore compares the account part only). Both conditions are now in place.
+  A clear issued after a write has started still wins (AsyncStorage runs operations in call order).
 - Sign-out, account deletion and a forced sign-out on 401 all call `clearOfflineCache`
   (`src/services/api.ts`); it clears the A cache for that account and then calls the
   listeners registered with `onOfflineCacheCleared`. `src/lib/query/client.ts` registers

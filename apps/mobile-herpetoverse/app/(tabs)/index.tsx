@@ -56,7 +56,7 @@ import { markCached, useScreenOffline } from '../../src/lib/offline/state';
 import { NotSavedError, notifyQueued } from '../../src/lib/offline/logs';
 import { useAttemptIds } from '../../src/lib/offline/attempts';
 import { usePendingLogs } from '../../src/lib/offline/usePendingLogs';
-import { pendingFeedingTag } from '../../src/lib/offline/pending';
+import { pendingFeedingTag, quickFedAllowed } from '../../src/lib/offline/pending';
 import { useRefetchOnOutboxSent } from '../../src/lib/offline/useOutboxSent';
 import { showReminderToast } from '../../src/components/ReminderToast';
 import {
@@ -401,7 +401,7 @@ function CollectionScreen() {
     const key = `${target.id}|fed`;
     try {
       // quickFeedAnimal remembers the animal's last meal server-side.
-      const res = await quickFeedAnimal(target.id, { clientId: feedAttempts.idFor(key) });
+      const res = await quickFeedAnimal(target.id, { clientId: feedAttempts.idFor(key), label: reptileTitle(target) });
       if (res.queued) {
         // Kept on this phone: the card shows "Fed · waiting to send".
         setActionTarget(null);
@@ -440,7 +440,7 @@ function CollectionScreen() {
     setQuickFedId(row.id);
     const key = `${row.id}|fed`;
     try {
-      const res = await quickFeedAnimal(row.id, { clientId: feedAttempts.idFor(key) });
+      const res = await quickFeedAnimal(row.id, { clientId: feedAttempts.idFor(key), label: reptileTitle(row) });
       if (res.queued) {
         // Kept on this phone: the card shows "Fed · waiting to send".
         notifyQueued(res, showReminderToast);
@@ -482,7 +482,7 @@ function CollectionScreen() {
           food_type: DEFAULT_CGD_FOOD_TYPE,
           accepted: true,
         },
-        { clientId: feedAttempts.idFor(key) },
+        { clientId: feedAttempts.idFor(key), label: reptileTitle(target) },
       );
       if (res.queued) {
         setActionTarget(null);
@@ -516,8 +516,9 @@ function CollectionScreen() {
   const handleLogShed = () => {
     if (!actionTarget) return;
     const animalId = actionTarget.id;
+    const name = encodeURIComponent(reptileTitle(actionTarget));
     setActionTarget(null);
-    router.push(`/reptile/log-shed/${animalId}` as never);
+    router.push(`/reptile/log-shed/${animalId}?name=${name}` as never);
   };
 
   const handleEditFromSheet = () => {
@@ -1058,6 +1059,7 @@ function ReptileCard({
   if (Number.isFinite(weight) && weight > 0) {
     secondary.push(`${Math.round(weight).toLocaleString()} g`);
   }
+  const fedAllowed = quickFedAllowed(pendingFeeding);
   const shedDays = daysSince(row.last_shed_at);
   if (shedDays != null) secondary.push(`shed ${shedDays}d ago`);
 
@@ -1180,14 +1182,17 @@ function ReptileCard({
 
         {/* Actions. These were long-press-only until now. */}
         <View style={styles.actionRow}>
+          {/* Not while "Fed · waiting to send" shows: a second tap would be a
+              second meal. Disabled, not hidden, so the row keeps its layout. */}
           <TouchableOpacity
             onPress={onFed}
-            disabled={fedBusy}
+            disabled={fedBusy || !fedAllowed}
             style={[
               styles.actionPrimary,
-              { backgroundColor: colors.primary, opacity: fedBusy ? 0.6 : 1 },
+              { backgroundColor: colors.primary, opacity: fedBusy || !fedAllowed ? 0.6 : 1 },
             ]}
             accessibilityRole="button"
+            accessibilityState={{ disabled: !!fedBusy || !fedAllowed }}
             accessibilityLabel={
               row.feeds_on_cgd
                 ? `Log a fresh CGD serving for ${reptileTitle(row)}`
@@ -1200,7 +1205,7 @@ function ReptileCard({
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={() => router.push(`/reptile/log-shed/${row.id}` as never)}
+            onPress={() => router.push(`/reptile/log-shed/${row.id}?name=${encodeURIComponent(reptileTitle(row))}` as never)}
             style={[styles.actionIconBtn, { borderColor: colors.border }]}
             accessibilityRole="button"
             accessibilityLabel={`Log a shed for ${reptileTitle(row)}`}
@@ -1213,7 +1218,7 @@ function ReptileCard({
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={() => router.push(`/reptile/log-weight/${row.id}` as never)}
+            onPress={() => router.push(`/reptile/log-weight/${row.id}?name=${encodeURIComponent(reptileTitle(row))}` as never)}
             style={[styles.actionIconBtn, { borderColor: colors.border }]}
             accessibilityRole="button"
             accessibilityLabel={`Log a weight for ${reptileTitle(row)}`}

@@ -75,9 +75,13 @@ function isoToYMD(iso: string): string {
 
 export function LogShedScreen() {
   const router = useRouter();
-  const { id, shedId } = useLocalSearchParams<{
+  // `name` (optional) is the animal's name from the screen that opened this
+  // form; it is kept only with an entry saved on this phone, for the
+  // "couldn't be saved" notice.
+  const { id, shedId, name } = useLocalSearchParams<{
     id?: string;
     shedId?: string;
+    name?: string;
   }>();
   const isEdit = Boolean(shedId);
   const { colors, layout } = useTheme();
@@ -149,6 +153,7 @@ export function LogShedScreen() {
       } else {
         const res = await createShed(id as string, payload, {
           clientId: saveAttempts.idFor('form'),
+          label: typeof name === 'string' ? name : undefined,
         });
         saveAttempts.settle('form');
         queued = res.queued;

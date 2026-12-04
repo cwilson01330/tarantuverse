@@ -16,6 +16,10 @@
  *  - If the phone can't store it either, NotSavedError: the caller must tell
  *    the keeper the entry was NOT saved. Nothing is ever dropped silently.
  *
+ * `label` (or `labels` per animal for Feeding Day) is the animal's name, kept
+ * with a queued entry only so the "couldn't be saved" notice can name it;
+ * it is never sent.
+ *
  * The id sent as `client_id` is the outbox entry id, so a request that reached
  * the server but timed out on the phone replays to the same row when the
  * outbox sends it again (the server answers a known client_id with the first
@@ -70,6 +74,12 @@ function withoutUndefined(body: Record<string, unknown>): Record<string, unknown
   return out;
 }
 
+/** The animal's name for the entry (OutboxEntry.label): trimmed, or nothing. */
+function cleanLabel(label: string | undefined): { label?: string } {
+  const t = typeof label === 'string' ? label.trim() : '';
+  return t ? { label: t } : {};
+}
+
 async function addEntry(e: Omit<OutboxEntry, 'attempts' | 'nextTryAt'>): Promise<boolean> {
   try {
     await hvOutbox.add(e);
@@ -94,7 +104,7 @@ export async function queueLog(
   animalId: string,
   path: string,
   body: object,
-  opts?: { clientId?: string; queuedBody?: Record<string, unknown> },
+  opts?: { clientId?: string; queuedBody?: Record<string, unknown>; label?: string },
 ): Promise<QueueLogResult> {
   const clientId = opts?.clientId ?? newClientId();
   const sent = { ...(body as Record<string, unknown>), client_id: clientId };
@@ -115,6 +125,7 @@ export async function queueLog(
       app: 'hv',
       mutationKey: [kind, 'create'],
       animalId,
+      ...cleanLabel(opts?.label),
       variables: { path, body: withoutUndefined({ ...sent, ...opts?.queuedBody }) },
       createdAt: Date.now(),
     });
@@ -156,7 +167,7 @@ export type QueueBulkResult =
  */
 export async function queueBulkFeedings(
   body: BulkFeedingBody,
-  opts?: { clientIds?: Record<string, string> },
+  opts?: { clientIds?: Record<string, string>; labels?: Record<string, string> },
 ): Promise<QueueBulkResult> {
   const ids = Array.from(new Set(body.animal_ids));
   const clientIds: Record<string, string> = {};
@@ -195,6 +206,7 @@ export async function queueBulkFeedings(
         app: 'hv',
         mutationKey: ['feeding', 'create'],
         animalId: id,
+        ...cleanLabel(opts?.labels?.[id]),
         variables: { path: `/animals/${id}/feedings`, body: single },
         // Keeps the batch's order when sent (oldest first).
         createdAt: createdAt + i,

@@ -840,7 +840,11 @@ export function AnimalDetailScreen() {
             key={a.label}
             style={styles.logBarItem}
             onPress={() =>
-              router.push(`/reptile/${a.route}/${animal.id}` as never)
+              router.push(
+                (a.route === 'log-weight' || a.route === 'log-shed'
+                  ? `/reptile/${a.route}/${animal.id}?name=${encodeURIComponent(animalTitle(animal))}`
+                  : `/reptile/${a.route}/${animal.id}`) as never,
+              )
             }
             accessibilityRole="button"
             accessibilityLabel={

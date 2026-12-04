@@ -334,7 +334,7 @@ function DashboardScreen() {
       setFeedingStatus((prev) => prev.filter((a) => a.id !== animal.id));
 
       try {
-        const res = await quickFeedAnimal(animal.id, { clientId: feedAttempts.idFor(key) });
+        const res = await quickFeedAnimal(animal.id, { clientId: feedAttempts.idFor(key), label: feedingName(animal) });
         if (res.queued) {
           // Saved on this phone: the row stays, tagged "Fed · waiting to send"
           // (a refetch now would only read the phone's copy).

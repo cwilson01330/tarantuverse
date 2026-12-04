@@ -695,7 +695,7 @@ function InvertDetailScreen() {
         fed_at: new Date().toISOString(),
         food_type: lastPrey,
         accepted: true,
-      }, { clientId: feedAttempts.idFor(key) });
+      }, { clientId: feedAttempts.idFor(key), label: invertDisplayName(invert) });
       if (res.queued) {
         // Shown below as "Fed · waiting to send"; the server isn't reachable to refresh from.
         notifyQueued(res, showReminderToast);

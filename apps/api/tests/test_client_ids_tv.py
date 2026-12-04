@@ -343,3 +343,28 @@ def test_concurrent_same_client_id_one_row(client, db_session, owner):
     db_session.refresh(inv)
     assert inv.current_instar == 3
     assert db_session.query(MoltLog).filter(MoltLog.client_id == mcid).count() == 1
+
+
+# ── a bulk that reached the server, replayed as per-animal singles ─────────
+
+@pytest.mark.parametrize("taxon", ["tarantula", "scorpion"])
+def test_bulk_then_single_replay_returns_bulk_row(client, db_session, owner, taxon):
+    """Spec section 9 call 1: Feeding Day timed out on the phone but the bulk
+    landed; the outbox then sends each animal on /inverts/{id}/feedings with the
+    bulk's client_id and its own body (the tap time, no client_ids map). Each
+    answers 200 with the row the bulk made; nothing new is written."""
+    aid = mk_animal(client, owner, name="Bulk", taxon=taxon)
+    cid = uuid.uuid4()
+    bulk = {"invert_ids": [aid], "fed_at": now_iso(), "accepted": True, "client_ids": {aid: str(cid)}}
+    rb = client.post("/api/v1/inverts/bulk-feedings", json=bulk, headers=hdr(owner))
+    assert rb.status_code == 201, rb.text
+    assert rb.json()["created_count"] == 1
+    # created_ids are animal ids; the bulk's row is found by its client_id.
+    bulk_row = str(db_session.query(FeedingLog).filter(FeedingLog.client_id == cid).one().id)
+
+    single = {"fed_at": now_iso(), "accepted": True, "food_type": "cricket", "client_id": str(cid)}
+    rs = client.post(f"/api/v1/inverts/{aid}/feedings", json=single, headers=hdr(owner))
+    assert rs.status_code == 200, rs.text
+    assert rs.json()["id"] == bulk_row
+    assert n_feedings(db_session, cid) == 1
+    assert db_session.query(FeedingLog).filter(FeedingLog.invert_id == uuid.UUID(aid)).count() == 1

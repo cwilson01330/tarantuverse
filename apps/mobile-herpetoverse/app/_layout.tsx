@@ -23,7 +23,11 @@ import { initializeIAP, endIAP } from '../src/services/iap';
 import { apiClient } from '../src/services/api';
 import { cancelAllFeedingReminders } from '../src/services/notifications';
 import { ReminderToast, showReminderToast } from '../src/components/ReminderToast';
-import { flushForSignedInUser, startOutboxFlushTriggers } from '../src/lib/offline/flushTriggers';
+import {
+  flushForSignedInUser,
+  reminderAlreadyLogged,
+  startOutboxFlushTriggers,
+} from '../src/lib/offline/flushTriggers';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { persistOptions, queryClient } from '../src/lib/query/client';
 import {
@@ -95,6 +99,9 @@ function ReminderBridge() {
         },
         showToast: showReminderToast,
         isSignedIn: () => !!tokenRef.current,
+        // A meal logged offline and still waiting on this phone: send it and
+        // don't log the reminder's Fed / Refused on top of it.
+        alreadyLogged: reminderAlreadyLogged,
         dismiss: async (notificationId) => {
           // eslint-disable-next-line @typescript-eslint/no-var-requires
           const Notifications = require('expo-notifications');

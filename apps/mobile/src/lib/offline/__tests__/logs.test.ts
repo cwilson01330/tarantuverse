@@ -54,6 +54,7 @@ import {
   startOutboxFlushTriggers,
   deleteAccountWithOutbox,
   FLUSH_DEBOUNCE_MS,
+  reminderAlreadyLogged,
 } from '../flushTriggers';
 import { outboxEvents, OUTBOX_SENT } from '../events';
 import { createAttemptIds } from '../attempts';
@@ -61,6 +62,9 @@ import {
   FED_WAITING,
   QUEUED_TOAST,
   REFUSED_WAITING,
+  describeEntry,
+  entryLabel,
+  quickFedAllowed,
   isFedWhilePending,
   pendingFeedingTag,
   rejectedNoticeTitle,
@@ -670,5 +674,126 @@ describe('account deletion', () => {
     await expect(deleteAccountWithOutbox(logout)).rejects.toBeTruthy();
     expect(logout).not.toHaveBeenCalled();
     expect(await tvOutbox.list(USER_A.id)).toHaveLength(1);
+  });
+});
+
+
+describe('final review fixes', () => {
+  // Fresh animals: earlier tests in this file sent meals for A, B and C.
+  const D = '3f2b8c1e-4444-4222-8333-444455556666';
+  const E = '3f2b8c1e-5555-4222-8333-444455556666';
+  const F = '3f2b8c1e-6666-4222-8333-444455556666';
+  const G = '3f2b8c1e-7777-4222-8333-444455556666';
+  const H = '3f2b8c1e-8888-4222-8333-444455556666';
+  const feedPath = (id: string) => `/inverts/${id}/feedings`;
+
+  test('M3: a queued entry keeps the name it was logged under; the name is never sent', async () => {
+    replies[`POST ${feedPath(D)}`] = 'network';
+    await queueLog('feeding', D, feedPath(D), { fed_at: '2026-12-02T10:00:00.000Z', accepted: true }, { label: '  Rosie ' });
+    const [e] = await tvOutbox.list(USER_A.id);
+    expect(e.label).toBe('Rosie');
+    expect(e.variables.body).not.toHaveProperty('label');
+    expect(posts()[0].body).not.toHaveProperty('label');
+  });
+
+  test('M3: no name, or a blank one, stores none (as before)', async () => {
+    replies[`POST ${feedPath(D)}`] = 'network';
+    await queueLog('feeding', D, feedPath(D), { fed_at: '2026-12-02T10:00:00.000Z', accepted: true });
+    await queueLog('feeding', D, feedPath(D), { fed_at: '2026-12-02T11:00:00.000Z', accepted: true }, { label: '   ' });
+    const waiting = await tvOutbox.list(USER_A.id);
+    expect(waiting).toHaveLength(2);
+    for (const e of waiting) expect(e).not.toHaveProperty('label');
+  });
+
+  test('M3: Feeding Day entries carry each animal name', async () => {
+    replies['POST /inverts/bulk-feedings'] = 'network';
+    await queueBulkFeedings({ invert_ids: [D, E, F], accepted: true }, { labels: { [D]: 'Rosie', [E]: ' Bo ' } });
+    const waiting = await tvOutbox.list(USER_A.id);
+    expect(waiting.map((e) => [e.animalId, e.label])).toEqual([
+      [D, 'Rosie'],
+      [E, 'Bo'],
+      [F, undefined],
+    ]);
+    expect(posts()[0].body).not.toHaveProperty('labels');
+  });
+
+  test('M3: a refused entry keeps its name and the notice prefers it', async () => {
+    replies[`POST ${feedPath(D)}`] = 'network';
+    await queueLog('feeding', D, feedPath(D), { fed_at: '2026-12-02T10:00:00.000Z', accepted: true }, { label: 'Rosie' });
+    replies[`POST ${feedPath(D)}`] = { status: 409, data: { detail: 'This animal has died. New logs are closed.' } };
+    await flushOutbox();
+    const [r] = await tvOutbox.rejected(USER_A.id);
+    expect(r.label).toBe('Rosie');
+    // Died animals are missing from the feeding-status lookup: the stored name wins.
+    expect(entryLabel(r, () => null)).toBe('Rosie');
+    expect(entryLabel(r, () => 'Someone else')).toBe('Rosie');
+    expect(entryLabel({ ...r, label: undefined }, () => 'Looked up')).toBe('Looked up');
+    expect(entryLabel({ ...r, label: undefined })).toBeNull();
+    expect(describeEntry(r, entryLabel(r))).toMatch(/^Rosie · Fed · /);
+  });
+
+  test('M11: quick Fed is offered only while no accepted meal waits', () => {
+    const waiting = (accepted: boolean): OutboxEntry => ({
+      id: `w-${String(accepted)}`,
+      accountId: USER_A.id,
+      app: 'tv',
+      mutationKey: ['feeding', 'create'],
+      animalId: D,
+      variables: { path: feedPath(D), body: { fed_at: 'x', accepted } },
+      createdAt: 1,
+      attempts: 0,
+      nextTryAt: 0,
+    });
+    expect(quickFedAllowed(pendingFeedingTag(D, [waiting(true)]))).toBe(false);
+    expect(quickFedAllowed(pendingFeedingTag(D, [waiting(false)]))).toBe(true);
+    expect(quickFedAllowed(pendingFeedingTag(D, []))).toBe(true);
+    expect(quickFedAllowed(null)).toBe(true);
+    expect(quickFedAllowed(undefined)).toBe(true);
+  });
+
+  test('M1: a reminder for an animal with a waiting meal sends the outbox and is already logged', async () => {
+    replies[`POST ${feedPath(E)}`] = 'network';
+    await queueLog('feeding', E, feedPath(E), { fed_at: '2026-12-02T10:00:00.000Z', accepted: true });
+    const server = feedingServer();
+    replies[`POST ${feedPath(E)}`] = server.handler(E);
+    calls.length = 0;
+
+    expect(await reminderAlreadyLogged(E)).toBe(true);
+    // The waiting meal went out; nothing else was posted.
+    expect(posts().map((c) => c.path)).toEqual([feedPath(E)]);
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+    expect(server.count()).toBe(1);
+  });
+
+  test('M1: still offline, the reminder is still not logged; the meal keeps waiting', async () => {
+    replies[`POST ${feedPath(F)}`] = 'network';
+    await queueLog('feeding', F, feedPath(F), { fed_at: '2026-12-02T10:00:00.000Z', accepted: true });
+    expect(await reminderAlreadyLogged(F)).toBe(true);
+    expect(await tvOutbox.list(USER_A.id)).toHaveLength(1);
+  });
+
+  test('M1: a waiting refusal, or nothing waiting, does not count (and sends nothing)', async () => {
+    replies[`POST ${feedPath(G)}`] = 'network';
+    await queueLog('feeding', G, feedPath(G), { fed_at: '2026-12-02T10:00:00.000Z', accepted: false });
+    calls.length = 0;
+    expect(await reminderAlreadyLogged(G)).toBe(false);
+    expect(await reminderAlreadyLogged(H)).toBe(false);
+    expect(posts()).toEqual([]);
+  });
+
+  test('M1: a meal sent by the app-open flush just before the tap still counts', async () => {
+    replies[`POST ${feedPath(H)}`] = 'network';
+    await queueLog('feeding', H, feedPath(H), { fed_at: '2026-12-02T10:00:00.000Z', accepted: true });
+    const server = feedingServer();
+    replies[`POST ${feedPath(H)}`] = server.handler(H);
+    expect(await flushOutbox()).toEqual({ sent: 1, rejected: 0, held: false });
+    expect(await tvOutbox.list(USER_A.id)).toEqual([]);
+    expect(await reminderAlreadyLogged(H)).toBe(true);
+    expect(server.count()).toBe(1);
+  });
+
+  test('M1: signed out, nothing counts', async () => {
+    signIn(null);
+    expect(await reminderAlreadyLogged(D)).toBe(false);
   });
 });
